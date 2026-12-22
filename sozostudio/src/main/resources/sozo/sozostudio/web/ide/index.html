@@ -8,6 +8,8 @@
   <link rel="stylesheet" href="/ide/editor.css">
   <link rel="stylesheet" href="/ide/play.css">
   <link rel="stylesheet" href="/ide/assist.css">
+  <link rel="stylesheet" href="/ide/search.css">
+  <link rel="stylesheet" href="/ide/research.css">
 </head>
 <body>
   <header class="ide-topbar" role="banner">
@@ -22,13 +24,15 @@
       <button id="btn-hist-fwd" class="ide-icon-btn" title="Forward (Alt+Right)" disabled aria-label="Navigate forward">→</button>
     </div>
 
-    <button id="btn-quick-open" class="ide-quick-open" title="Quick Open (Ctrl+K)">
-      <span>Search resources…</span>
-      <kbd>Ctrl+K</kbd>
+    <button id="btn-quick-open" class="ide-quick-open" title="Quick Open (Ctrl+P)">
+      <span>Quick open…</span>
+      <kbd>Ctrl+P</kbd>
     </button>
 
     <nav class="ide-views" aria-label="Workspace tools">
       <button class="ide-view-btn active" data-ws-view="workbench" id="btn-ws-workbench">Workbench</button>
+      <button class="ide-view-btn" data-ws-view="search" id="btn-ws-search" title="Project search (Ctrl+Shift+F)">Search</button>
+      <button class="ide-view-btn" data-ws-view="research" id="btn-ws-research">Research</button>
       <button class="ide-view-btn" data-ws-view="play" id="btn-ws-play">Play &amp; Tests</button>
       <button class="ide-view-btn" data-ws-view="palettes" id="btn-ws-palettes">Palette Lab</button>
       <button class="ide-view-btn" data-ws-view="compare" id="btn-ws-compare">A/B Compare</button>
@@ -36,6 +40,7 @@
     </nav>
 
     <div class="ide-top-actions">
+      <button id="btn-commands" class="ide-icon-btn ide-mono" title="Commands (Ctrl+Shift+P)" aria-label="Commands">&gt;_</button>
       <button id="btn-toggle-explorer" class="ide-icon-btn" title="Toggle Explorer (Ctrl+B)" aria-label="Toggle Explorer">◧</button>
       <button id="btn-toggle-inspector" class="ide-icon-btn" title="Toggle References &amp; Details" aria-label="Toggle Inspector">◨</button>
       <button id="btn-help-popover" class="ide-icon-btn" title="Keyboard shortcuts &amp; help (?)" aria-label="Help">?</button>
@@ -49,6 +54,7 @@
         <span class="ide-pane-title">Explorer</span>
         <span id="explorer-count" class="ide-count">0</span>
         <button id="btn-refresh-index" class="ide-mini-btn" title="Refresh resource index">↻</button>
+        <button id="dock-explorer" class="ide-mini-btn ide-dock">⇄</button>
       </div>
       <div class="ide-explorer-filter">
         <input id="explorer-search" class="ide-input" type="search" placeholder="Filter by name, folder, kind…" aria-label="Filter resources">
@@ -56,6 +62,7 @@
       </div>
       <div id="explorer-tree" class="ide-tree" role="tree" tabindex="0" aria-label="Project resources"></div>
     </aside>
+    <div id="resize-explorer" class="ide-sash" role="separator" aria-label="Resize explorer" aria-controls="ide-explorer" aria-orientation="vertical" tabindex="0"></div>
 
     <!-- ==================== CENTER: WORKBENCH / WORKSPACE VIEWS ==================== -->
     <main class="ide-main" role="main">
@@ -72,17 +79,36 @@
             <span id="res-dirty" class="ide-dirty-pill hidden">Unsaved</span>
           </div>
           <div class="ide-res-actions">
+            <button id="btn-split" class="ide-mini-btn hidden" title="Choose a script to open beside this map">Split script</button>
+            <button id="btn-research" class="ide-mini-btn">Research</button>
             <button id="btn-res-help" class="ide-mini-btn hidden" title="Resource help">? Help</button>
             <button id="btn-res-reload" class="ide-mini-btn" title="Reload resource from server">Reload</button>
           </div>
         </div>
 
-        <div id="ide-mount" class="ide-mount">
-          <div class="ide-empty">
-            <h2>Select a resource to begin</h2>
-            <p>Browse folders in the Explorer or press <kbd>Ctrl+K</kbd> to jump directly to any map, script, sprite, palette, or text entry.</p>
+        <div class="ide-editors">
+          <div id="ide-mount" class="ide-mount">
+            <div class="ide-empty">
+              <h2>Select a resource to begin</h2>
+              <p>Browse folders in the Explorer or press <kbd>Ctrl+P</kbd> to jump directly to any map, script, sprite, palette, or text entry.</p>
+            </div>
           </div>
+          <div id="resize-split" class="ide-sash hidden" role="separator" aria-label="Resize script" aria-controls="ide-split" tabindex="0"></div>
+          <section id="ide-split" class="hidden" aria-label="Linked script">
+            <div class="ide-pane-header">
+              <strong id="split-title"></strong><span id="split-dirty" class="ide-dirty-pill hidden">Unsaved</span>
+              <button id="close-split" class="ide-mini-btn" aria-label="Close script split">×</button>
+            </div>
+            <div id="split-mount" class="ide-mount"></div>
+          </section>
         </div>
+      </section>
+
+      <section id="ws-search" class="ide-ws-panel">
+        <div id="ws-search-mount" class="ide-mount"></div>
+      </section>
+      <section id="ws-research" class="ide-ws-panel">
+        <div id="ws-research-mount" class="ide-mount"></div>
       </section>
 
       <!-- Embedded Play & Tests View (mounted via ./play.js) -->
@@ -110,6 +136,7 @@
     <aside id="ide-inspector" class="ide-inspector" aria-label="References and Details">
       <div class="ide-pane-header">
         <span class="ide-pane-title">References &amp; Info</span>
+        <button id="dock-inspector" class="ide-mini-btn ide-dock">⇄</button>
       </div>
       <div id="inspector-body" class="ide-inspector-body">
         <div class="ide-ins-section">
@@ -130,6 +157,7 @@
         </div>
       </div>
     </aside>
+    <div id="resize-inspector" class="ide-sash" role="separator" aria-label="Resize inspector" aria-controls="ide-inspector" aria-orientation="vertical" tabindex="0"></div>
   </div>
 
   <footer class="ide-statusbar" role="status">
@@ -138,11 +166,11 @@
     <span id="sb-message" class="ide-sb-right">Ready</span>
   </footer>
 
-  <!-- Quick Open Dialog (Ctrl+K) -->
+  <!-- Quick Open Dialog (Ctrl+P) -->
   <div id="quick-open-modal" class="ide-modal hidden" role="dialog" aria-modal="true" aria-label="Quick Open Resource">
     <div class="ide-modal-backdrop" data-close-qo></div>
     <div class="ide-qo-card">
-      <input id="qo-input" class="ide-qo-input" type="text" placeholder="Type resource label, folder, kind, or ID…" autocomplete="off">
+      <input id="qo-input" role="combobox" aria-expanded="true" aria-controls="qo-results" class="ide-qo-input" type="text" placeholder="Type resource label, folder, kind, or ID…" autocomplete="off">
       <div id="qo-results" class="ide-qo-results" role="listbox"></div>
     </div>
   </div>

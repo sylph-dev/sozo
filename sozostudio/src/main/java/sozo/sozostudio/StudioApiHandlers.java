@@ -112,6 +112,7 @@ public final class StudioApiHandlers {
 
   private final CoreStudioHost host;
   private final CoreIdeResourceProvider ideFallback;
+  private final ResearchApi research;
   private final String sylphBaseUrl;
   private final String sylphCompareBaseUrl;
   private final String sylphPassword;
@@ -120,6 +121,7 @@ public final class StudioApiHandlers {
   StudioApiHandlers(CoreStudioHost host) {
     this.host = Objects.requireNonNull(host, "host");
     this.ideFallback = new CoreIdeResourceProvider(host.config());
+    this.research = new ResearchApi(host.config(), this::callResearchTool);
     this.sylphBaseUrl = normalizeBaseUrl(host.config().sylphUrl());
     this.sylphCompareBaseUrl = normalizeBaseUrl(host.config().sylphCompareUrl());
     this.sylphPassword = host.config().sylphPassword();
@@ -176,6 +178,10 @@ public final class StudioApiHandlers {
       throws IOException {
     String root = segs[1];
     switch (root) {
+      case "research" -> {
+        research.handle(exchange, method, segs);
+        return;
+      }
       case "ide" -> {
         if (host.session().handleApi(exchange, method, rawPath, segs)) {
           return;
@@ -681,6 +687,16 @@ public final class StudioApiHandlers {
     } finally {
       Files.deleteIfExists(tmpState);
     }
+  }
+
+  private JsonObject callResearchTool(String tool, JsonObject args) throws IOException {
+    if (sylphBaseUrl == null) {
+      throw new IOException("Sylph Web is not configured");
+    }
+    JsonObject request = JsonObject.builder().put("tool", tool).put("args", args).build();
+    HttpResponse<byte[]> response =
+        sendSylphPost(sylphBaseUrl, "/api/tool", JsonCanonical.formatCompactBytes(request));
+    return ResearchApi.result(response.statusCode(), response.body());
   }
 
   private void handleSylphTool(HttpExchange exchange, String targetBaseUrl) throws IOException {

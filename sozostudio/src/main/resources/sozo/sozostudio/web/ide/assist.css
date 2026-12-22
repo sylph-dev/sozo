@@ -1,17 +1,36 @@
-/* Scoped Assisted Map Editor stylesheet */
+/* A single scroll surface; the inspector stacks below the viewport in a split. */
 .mapAssist {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: start;
-  gap: 1rem;
-  padding: 1rem;
+  container-type: inline-size;
   color: var(--text);
-  line-height: 1.5;
-}
-.mapAssist > div {
-  flex: 2 1 24rem;
-  min-width: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  height: 100%;
   overflow: auto;
+}
+.mapAssist fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+.mapAssist-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(14rem, 28%, 20rem);
+}
+.mapAssist-view, .mapAssist-inspector {
+  min-width: 0;
+  padding: .85rem;
+}
+.mapAssist-view {
+  background: var(--bg);
+}
+.mapAssist-inspector {
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+.mapAssist-scroll {
+  overflow: auto;
+  max-height: 65vh;
 }
 .mapAssist canvas {
   display: block;
@@ -20,19 +39,40 @@
   touch-action: none;
   cursor: crosshair;
   image-rendering: pixelated;
-  border: 1px solid var(--line);
-  border-radius: 4px;
 }
-.mapAssist fieldset {
-  flex: 1 1 18rem;
-  min-width: 0;
+.mapAssist .mapAssist-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+}
+.mapAssist .mapAssist-bar {
+  padding: .4rem .8rem;
+  border-bottom: 1px solid var(--line);
+}
+.mapAssist .mapAssist-bar label {
+  display: flex;
+  align-items: center;
   margin: 0;
-  padding: 1rem;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel);
+  max-width: 100%;
 }
-.mapAssist legend,
+.mapAssist h3, .mapAssist p, .mapAssist output {
+  margin: .45rem 0;
+  display: block;
+}
+.mapAssist h3 { font-size: 13px; }
+.mapAssist label, .mapAssist select { min-width: 0; }
+.mapAssist [hidden] { display: none !important; }
+.mapAssist [role=status] { color: var(--text); }
+.mapAssist button[data-map=approve]:enabled {
+  background: var(--accent);
+  color: var(--bg);
+}
+@container (max-width: 660px) {
+  .mapAssist-body { grid-template-columns: minmax(0, 1fr); }
+  .mapAssist-scroll { max-height: 45vh; }
+}
+.mapAssist h3,
 .mapAssist summary {
   font-weight: 600;
   color: var(--accent);
@@ -77,7 +117,7 @@
   font-size: 12px;
 }
 .mapAssist button {
-  margin: 0.25rem 0.35rem 0.25rem 0;
+  margin: 0;
 }
 .mapAssist button:disabled {
   opacity: 0.45;
@@ -99,7 +139,7 @@
   margin: 0.5rem 0;
 }
 .mapAssist output,
-.mapAssist > div p {
+.mapAssist p {
   color: var(--muted);
   font-size: 12px;
   overflow-wrap: anywhere;

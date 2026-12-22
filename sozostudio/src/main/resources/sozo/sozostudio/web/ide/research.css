@@ -1,0 +1,193 @@
+/* Research inherits the workbench palette. Adapt to the dock, not the viewport. */
+.rs {
+  container: research / inline-size;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  color-scheme: dark;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  scrollbar-color: var(--active) transparent;
+}
+
+.rs [hidden] { display: none !important; }
+.rs :is(input, textarea, select, button) {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--text);
+  background: var(--bg);
+  font: inherit;
+  padding: 4px 7px;
+  accent-color: var(--accent);
+}
+.rs :is(input:not([type=checkbox], [type=radio]), textarea, select) { width: 100%; }
+.rs textarea { display: block; resize: vertical; min-height: 4.5em; }
+.rs label {
+  display: block;
+  color: var(--muted);
+  min-width: 0;
+}
+.rs label :is(input:not([type=checkbox], [type=radio]), select, textarea) { margin-top: 3px; }
+.rs button {
+  background: var(--panel-2);
+  padding-inline: 9px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.rs :is(button:enabled, summary):hover { background: var(--hover); color: var(--text); }
+.rs :disabled { opacity: .5; cursor: default; }
+.rs :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rs a { color: var(--accent); }
+.rs :is(pre, code) { font-family: var(--font-mono); }
+.rs pre {
+  margin: 0;
+  max-height: 20em;
+  padding: 8px;
+  background: var(--bg);
+  overflow: auto;
+  line-height: 1.6;
+}
+.rs :is(p, small) { display: block; margin: 4px 0; }
+.rs small { font-size: 11px; }
+.rs-muted, .rs small { color: var(--muted); }
+.rs .rs-error { color: var(--danger); white-space: pre-wrap; }
+.rs-bar, .rs-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.rs-row { align-items: end; }
+.rs-row > label { flex: 1 1 120px; }
+.rs-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+  gap: 8px 10px;
+}
+
+.rs-wide { grid-column: 1 / -1; }
+.rs :is(h2, h3) { font-size: 13px; font-weight: 600; margin: 0; }
+.rs .rs-primary:enabled { background: var(--accent); color: var(--bg); font-weight: 650; }
+.rs .rs-primary:enabled:hover { background: color-mix(in srgb, var(--accent), white 18%); }
+.rs .rs-primary:focus-visible, .rs-byte[aria-current=true]:focus-visible { outline-color: var(--bg); }
+.rs .rs-danger { color: var(--danger); }
+.rs .rs-danger:enabled:hover { background: color-mix(in srgb, var(--danger) 20%, var(--panel)); }
+
+/* Keep the index and inspector independently scrollable, including on short docks. */
+.rs-explorer, .rs-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--panel);
+}
+.rs-explorer {
+  overflow: auto;
+  padding: 10px;
+  gap: 7px;
+  border-bottom: 1px solid var(--line);
+}
+.rs-explorer > * { flex-shrink: 0; }
+.rs-explorer .rs-bar { justify-content: space-between; }
+.rs-explorer progress { display: block; width: 100%; height: 7px; accent-color: var(--ok); }
+.rs-list { flex: 1 0 75px; overflow: auto; }
+.rs-list button {
+  display: block;
+  text-align: left;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 6px;
+}
+.rs-list strong { font-weight: 550; }
+.rs-list small { margin: 1px 0 0; }
+.rs-list button[aria-current=true], .rs-tabs button[aria-pressed=true] {
+  background: var(--active);
+  color: var(--text);
+}
+.rs-list button[aria-current=true] small { color: color-mix(in srgb, var(--text), var(--accent) 30%); }
+.rs-main { overflow: auto; }
+.rs-main > * { flex-shrink: 0; }
+.rs-main > .rs-bar { padding: 8px 10px; }
+.rs-main > form :is(input, select, label) { flex: 1 1 10ch; }
+.rs-main > form :is(input, select) { font-family: var(--font-mono); }
+.rs-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px 8px; }
+.rs-tabs button {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-weight: 550;
+}
+.rs-view, .rs-panel {
+  border-block: 1px solid var(--line);
+  overflow: auto;
+  scroll-padding: 6px;
+}
+.rs-view {
+  flex: 0 1 34%;
+  min-height: 130px;
+  font: 12px/1.6 var(--font-mono);
+  background: var(--bg);
+}
+.rs-view > :is(p, .rs-bar) { padding: 5px 9px; font: 12px/1.4 var(--font-sans); }
+.rs-view pre { max-height: none; overflow: visible; }
+.rs-view table { border-spacing: 0; min-width: min(100%, 800px); white-space: pre; }
+.rs-view td:nth-child(4n + 2):has(.rs-byte) { padding-left: 7px; }
+.rs-view tr:nth-child(even) { background: var(--panel); }
+.rs-view tr:hover { background: var(--hover); }
+.rs-view th {
+  color: var(--accent);
+  font-weight: 500;
+  position: sticky;
+  left: 0;
+  background: var(--panel-2);
+  padding: 0 9px;
+}
+.rs-view td { padding: 1px 5px; }
+.rs-view td:has(.rs-byte) { text-align: center; padding: 1px; }
+.rs-view .rs-byte { width: 100%; padding: 2px 4px; background: none; border: none; border-radius: 2px; }
+.rs-view .rs-byte:enabled:hover { background: var(--active); }
+.rs-view .rs-byte:is([aria-current=true], [aria-pressed=true]) {
+  background: var(--accent);
+  color: var(--bg);
+}
+.rs-panel { flex: 1 0 170px; padding: 10px 12px; }
+.rs-edit > * + * { margin-top: 10px; }
+.rs-edit input[readonly] { color: var(--muted); background: var(--panel-2); }
+.rs-main footer [role=status] { flex: 1 1 110px; max-height: 5em; overflow: auto; }
+
+/* Narrow docks stack the symbol index above a full-width work area. */
+@container research (min-width: 600px) {
+  .rs-explorer {
+    width: clamp(185px, 24cqi, 330px);
+    border-bottom: 0;
+    border-right: 1px solid var(--line);
+  }
+}
+@container research (width < 600px) {
+  .rs-explorer, .rs-main { grid-column: 1 / -1; }
+  .rs-explorer { height: 290px; }
+  .rs-main { min-height: 580px; }
+  .rs-view { flex-basis: 175px; }
+}
+
+/* Live tools and isolated experiments */
+.rs-lab details { border-bottom: 1px solid var(--line); padding-block: 4px; }
+.rs-lab summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 6px;
+  border-radius: 4px;
+}
+.rs-lab summary::marker { color: var(--muted); }
+.rs-lab details[open] > summary { background: var(--panel-2); }
+.rs-lab details > :not(summary) { margin-block: 8px; }
+.rs-lab :is(pre, textarea, output) { font-family: var(--font-mono); }
+.rs-lab output { display: block; white-space: pre-wrap; }
+.rs-lab :is(pre, output):empty { display: none; }

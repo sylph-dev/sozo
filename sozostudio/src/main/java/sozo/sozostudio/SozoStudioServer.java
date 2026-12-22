@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -22,24 +23,22 @@ import sozo.sozostudio.plugin.SozoStudioPlugin;
  * {@code /embed/sylph-a/*} and {@code /embed/sylph-b/*}.
  */
 public final class SozoStudioServer implements AutoCloseable {
-  public static final String VERSION = "0.1.0-SNAPSHOT";
+  public static final String VERSION = "0.2.0-SNAPSHOT";
   /** Wildcard dual-stack bind. */
   public static final String DEFAULT_HOST = "*";
   public static final int DEFAULT_PORT = 9998;
   public static final String DEFAULT_SYLPH_URL = "http://127.0.0.1:9999";
 
   private static final String WEB_RESOURCE_PREFIX = "/sozo/sozostudio/web/";
-  private static final String IDE_RESOURCE_PREFIX = "/sozo/sozostudio/web/ide/";
-  private static final Map<String, String> IDE_ASSETS =
-      Map.of(
-          "/ide/shell.js", "shell.js",
-          "/ide/shell.css", "shell.css",
-          "/ide/editor.js", "editor.js",
-          "/ide/editor.css", "editor.css",
-          "/ide/play.js", "play.js",
-          "/ide/play.css", "play.css",
-          "/ide/assist.js", "assist.js",
-          "/ide/assist.css", "assist.css");
+  private static final Set<String> IDE_ASSETS =
+      Set.of(
+          "/ide/shell.js", "/ide/shell.css",
+          "/ide/editor.js", "/ide/editor.css",
+          "/ide/play.js", "/ide/play.css",
+          "/ide/assist.js", "/ide/assist.css",
+          "/ide/search.js", "/ide/search.css",
+          "/ide/research.js", "/ide/research.css",
+          "/ide/research-lab.js");
   private static final Map<String, String> CLASSIC_FILES =
       Map.of(
           "/classic/", "index.html",
@@ -326,14 +325,13 @@ public final class SozoStudioServer implements AutoCloseable {
 
     // 1. Primary IDE shell at / and /index.html
     if ("/".equals(rawPath) || "/index.html".equals(rawPath)) {
-      serveBundledResource(exchange, IDE_RESOURCE_PREFIX + "index.html", "index.html");
+      serveBundledResource(exchange, WEB_RESOURCE_PREFIX + "ide/index.html", "index.html");
       return;
     }
 
-    // 2. Modular IDE ES modules & scoped stylesheets at /ide/{shell,editor,play,assist}.{js,css}
-    String ideAsset = IDE_ASSETS.get(rawPath);
-    if (ideAsset != null) {
-      serveBundledResource(exchange, IDE_RESOURCE_PREFIX + ideAsset, ideAsset);
+    // 2. Only serve explicitly registered IDE modules and stylesheets.
+    if (IDE_ASSETS.contains(rawPath)) {
+      serveBundledResource(exchange, WEB_RESOURCE_PREFIX + rawPath.substring(1), rawPath);
       return;
     }
 

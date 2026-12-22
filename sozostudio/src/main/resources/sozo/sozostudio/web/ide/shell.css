@@ -788,3 +788,50 @@ kbd {
 .ide-toast.ok { border-left: 3px solid var(--ok); }
 .ide-toast.warn { border-left: 3px solid var(--warn); }
 .ide-toast.danger { border-left: 3px solid var(--danger); }
+
+/* Dock ordering is independent of editor lifetime (including embedded frames). */
+.ide-topbar { overflow-x: auto; white-space: nowrap; scrollbar-width: thin; }
+.ide-topbar > * { flex-shrink: 0; }
+.ide-quick-open { width: clamp(166px, 15vw, 240px); }
+.ide-pane-header { overflow: hidden; white-space: nowrap; }
+.ide-pane-title, #split-title { text-overflow: ellipsis; overflow: hidden; }
+#dock-inspector, #close-split { margin-left: auto; }
+.ide-body { overflow-x: auto; }
+.ide-body > aside { width: var(--size); flex: none; max-width: none; min-width: 0; }
+.ide-main { min-width: min(100vw, 380px); container-type: inline-size; }
+.ide-sash {
+  flex: 0 0 6px;
+  background: var(--panel);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.ide-sash::before {
+  content: "";
+  display: block;
+  height: 100%;
+  background: no-repeat center / 2px 32px linear-gradient(var(--muted),var(--muted));
+}
+.ide-sash:hover, .ide-sash:focus-visible { background: var(--active); }
+:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+.ide-editors { display: flex; flex: 1; min-height: 0; }
+.ide-mount { min-width: 0; }
+#ide-split { display: flex; flex-direction: column; flex: 0 0 var(--size); min-width: 0; min-height: 0; }
+#ide-split .ide-pane-header { background: var(--panel); }
+.ide-res-actions { white-space: nowrap; }
+.ide-res-bar { overflow-x: auto; }
+.ide-statusbar span, .ide-qo-item > span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.ide-tab { flex: none; }
+.ide-tree:focus-visible, .ide-qo-input:focus-visible { outline: 1px solid var(--muted); outline-offset: -1px; }
+@container (max-width: 830px) {
+  .ide-editors { flex-direction: column; }
+  #resize-split { cursor: row-resize; }
+  #resize-split::before { background-size: 32px 2px; }
+  #res-folder, .ide-breadcrumb .ide-sep { display: none; }
+}
+@media (max-width: 1250px) {
+  .ide-brand .ide-badge { display: none; }
+  .ide-brand { min-width: 0; }
+  .ide-topbar { gap: 4px; padding-inline: 6px; }
+  .ide-view-btn { padding-inline: 6px; }
+}

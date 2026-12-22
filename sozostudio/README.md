@@ -2,28 +2,45 @@
 
 Pure game-agnostic SNES authoring IDE, Studio SDK, and embedded HTTP host (`sozo.sozostudio`).
 
+## Studio 0.2 workflow
+
+1. Open a resource with **Ctrl+P** or **Ctrl+K**. Use **Ctrl+Shift+P** to find commands and **Ctrl+B** to toggle Explorer. Move between tabs with the arrow keys and close a tab with **Delete**.
+2. Choose **Split script** or select a map object with a script link to study the script alongside the map. Use **F12** for definitions and **Shift+F12** for references. Navigation depends on the symbols and relationships in the project index.
+3. Open Search with **Ctrl+Shift+F**. Preview project replacements before applying them. Save dirty tabs first. Replacements are saved per resource, not as a single project transaction. If a revision changed, review the current contents and repeat the search rather than overwriting the newer edit.
+4. In **Research**, select a symbol or inspect an address. Compare the byte view with disassembly and IR where available. Record the address space, type, confidence, evidence and reproduction steps. A note about a field does not change its bytes or implement native compilation.
+5. With Sylph attached, use the lab to watch memory or compare an isolated trial against a control. Check that the emulator is running the intended build before interpreting results. Review evidence before saving it. The AI handoff is manual: inspect the request before sharing it and verify suggested explanations independently.
+
+Use **⇄** in a panel header to change docking. Drag a divider or focus it and press the arrow keys to resize it. **Home** and **End** jump to the size limits; **Enter** resets the divider. The browser remembers the layout and open tabs. Use **Reset layout** from the command palette to start over. Save edits before reloading.
+
 ## Architecture
 `sozostudio` contains **zero** game-specific classes, routes, presets, or hardcoded game tabs. Game-specific studios plug in via Java `ServiceLoader` implementing `sozo.sozostudio.plugin.SozoStudioPlugin` and `StudioSession`.
 
 ### Routes & Web Surface
-- **`/` & `/index.html`** — Modular desktop **Sozo IDE** (`web/ide/index.html`) importing `/ide/{shell,editor,play,assist}.{js,css}` as standard browser ES modules with shared CSS variables (`--bg`, `--panel`, `--text`, `--muted`, `--accent`, `--line`).
+- **`/` & `/index.html`** — Modular desktop **Sozo IDE** (`web/ide/index.html`) importing `/ide/{shell,editor,play,assist,search,research}.{js,css}` and `/ide/research-lab.js` as standard browser ES modules with shared CSS variables (`--bg`, `--panel`, `--text`, `--muted`, `--accent`, `--line`).
 - **`/classic/`** — Preserves the classic Studio UI (including game-specific `loadWebResource(...)` overrides) with automatic `/classic/style.css` and `/classic/app.js` path rewriting, also accessible embedded inside the IDE.
 - **`/api/ide/resources`, `/api/ide/resource`, `/api/ide/map`** — Integration Contract v1 endpoints: delegates to the active `StudioSession.handleApi(...)` first, with `CoreIdeResourceProvider` fallback in generic mode (discovers real workspace files, restricts writes to `mods/` overlays, enforces SHA-256 `revision` checks with `409 Conflict` on stale saves).
+- **`GET /api/ide/search?q=…`** — Optional plugin accelerator for literal, case-insensitive text search. Return `{results:[{id,line,text}]}` with one-based line numbers and the matching line text. Set `truncated:true` for partial results.
+- **`/api/research`** — GET the current snapshot and POST JSON `{revision,entry}` or `{revision,delete:id}`. A stale revision returns `409`. Records live under `.sozo/research/` in the project, scoped by the base ROM’s SHA-256 (excluding a detected copier header). Without a base ROM, the project path selects a separate notebook. Back up this directory with your project; it may contain private notes or traces. See the [Research guide](RESEARCH.md) for details.
 - **`/api/palettes/*`** — Generic 15-bit BGR555 Palette & Lighting Lab with live 0 ms CGRAM poke via `sylph_mem`. Resource index entries of kind `palette` can set a top-level string `paletteId` matching a palette list ID independently of `label`. Without it the shell uses the legacy label lookup. An unknown explicit ID does not open another palette.
 - **`/api/sylph/*`, `/api/sylph-b/*`, `/embed/sylph-a/*`, `/embed/sylph-b/*`** — Hardened Sylph Web reverse proxy with automatic `X-Sylph-Password` header injection, unbuffered streaming for `/events` and `/api/play/stream`, and strict server-side argument allowlisting:
   - `sylph_state`: allows only named `save`/`list`/`load`/`delete`/`info` slots (`isSafeSegment`, no arbitrary filesystem import/export paths).
   - `sylph_sim`: enforces non-committing replay via `SAFE_SYLPH_SIM_ARGS` allowlist (`commit` must be omitted or `"none"`; rejects `auto_commit`, `commit_handle`, `commit_best`, `commit_index`, etc. with `403`).
   - `sylph_reload_rom`: restricted to paths inside `buildDir` or equal to `baseRomPath`.
 
-### Tested Capabilities
-- **Workbench (`shell.js`)**: Keyboard-accessible folder Explorer, kind filters, Quick Open (`Ctrl+K`), open tabs with dirty dot + discard confirmation + `beforeunload` guard, Back/Forward navigation history (`Alt+Left`/`Alt+Right`), contextual `?` Help popovers, bidirectional Outbound Refs & computed Inbound Backlinks with `:line` jumps, built-in Palette Lab, Live A/B Compare, and embedded `/classic/`.
+### Workspace modules
+- **Workbench (`shell.js`)**: Keyboard-accessible folder Explorer, kind filters, open tabs with dirty dot + discard confirmation + `beforeunload` guard, Back/Forward navigation history (`Alt+Left`/`Alt+Right`), contextual `?` Help popovers, bidirectional Outbound Refs & computed Inbound Backlinks with `:line` jumps, built-in Palette Lab, Live A/B Compare, and embedded `/classic/`.
 - **Authoring (`editor.js`)**: Lua 5.3 syntax highlighting, live static diagnostics (strings, brackets, block balance), `Ctrl+Space` inline completions, symbols outline, Find (`Ctrl+F`), Go to Line (`Ctrl+G` & `ctx.line`), side-by-side Original/Source vs. Working/Translation diff, and revision-safe save (`Ctrl+S`, `409 Conflict` banner).
 - **Play & Isolated Replay (`play.js`)**: Embedded live 60 FPS Sylph Play Mode, named checkpoint save/list/load, explicit `Resume A`/`Pause A`/`Step 1f` controls synced with iframe overlay state, optional `allow_rom_mismatch` toggle (default `false`, SRAM compatibility required), hot-reload when advertised (`pack_reload_enabled`), and isolated non-committing v2 replay tests.
-- **Assisted Map Editor (`assist.js`)**: Keyboard/drag region selection (up to 256 cells), deterministic offline 4-neighbor tile widening, explicit manual structured AI JSON request/response handoff with one-time nonce token (zero silent network uploads), amber diff preview, atomic approve, discard, and revision-aware undo.
+- **Assisted Map Editor (`assist.js`)**: Keyboard/drag region selection (up to 256 cells), deterministic offline 4-neighbor tile widening, explicit manual structured AI JSON request/response handoff with one-time nonce token (zero silent network uploads), amber diff preview, atomic approve, discard, and revision-aware undo/redo. Plugins can expose selectable geometry, terrain brushes, animation frames and checkpoint-backed play. A checkpoint restores recorded state, not an arbitrary coordinate warp. Check the plugin’s warnings before capturing or restoring state.
+
+### Editing and history
+
+- **Text:** Undo and redo track up to 100 steps (four million characters, retaining at least one step). History stores up to 20 snapshots and 500,000 characters per project file in this browser. Restoring a snapshot changes the buffer, not the file on disk. Use History to clear saved text on shared devices.
+- **Maps:** Use **Inspect/move** to select objects or **Select cells** to bypass objects. Use arrows and Shift+arrows to adjust a selection, then Enter to preview and **Approve** to apply. A terrain brush paints a rectangle; collision swaps move both tiles and their artwork. Use **Ctrl+Z** and **Ctrl+Y** or the toolbar for undo and redo. Frame overlays, zoom and animation previews depend on the map and provider.
 
 ### Current Limitations
 - Replay test cases and run history live in browser session memory until page reload (not yet persisted to disk).
-- Assisted map editing caps selections at 256 cells per edit, supports one undo step per mount, and previews amber positions + numeric tile diffs rather than re-rendering full SNES artwork client-side.
+- Assisted map editing caps selections at 256 cells per edit and previews amber positions + numeric tile diffs rather than re-rendering full SNES artwork client-side.
 - Generic fallback mode (`CoreIdeResourceProvider`) does not support `POST /api/ide/map` (`501`) and only allows text saves under `mods/`.
 
 ## Build & Test
@@ -31,10 +48,9 @@ Pure game-agnostic SNES authoring IDE, Studio SDK, and embedded HTTP host (`sozo
 # Java unit & HTTP integration tests + CLI distribution
 ./gradlew check installDist
 
-# Frontend ES module syntax & unit tests (Node 20+)
-for f in shell.js editor.js play.js assist.js; do
-  node --check "src/main/resources/sozo/sozostudio/web/ide/$f"
+# Frontend ES module syntax & unit tests (Node 22.7+)
+for f in src/main/resources/sozo/sozostudio/web/ide/*.js; do
+  node --check "$f" || exit 1
 done
-node src/test/js/ide_modules.test.mjs
-node src/test/js/ide_shell.test.mjs
+node --test src/test/js/*.test.mjs
 ```
