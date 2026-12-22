@@ -1,0 +1,921 @@
+package sozo.sozostudio;
+
+import static sozo.sozostudio.StudioHttpUtil.*;
+
+import com.sun.net.httpserver.HttpExchange;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import sozo.kintsugi.json.JsonArray;
+import sozo.kintsugi.json.JsonCanonical;
+import sozo.kintsugi.json.JsonException;
+import sozo.kintsugi.json.JsonObject;
+import sozo.kintsugi.json.JsonParser;
+import sozo.kintsugi.json.JsonString;
+import sozo.kintsugi.json.JsonValue;
+import sozo.sozostudio.CorePaletteStore.PaletteData;
+import sozo.sozostudio.CorePaletteStore.PaletteSummary;
+import sozo.sozostudio.CoreStudioHost.PluginSnapshot;
+import sozo.sozostudio.plugin.SozoStudioPlugin;
+import sozo.sozostudio.plugin.SozoStudioPlugin.PaletteTarget;
+import sozo.sozostudio.plugin.SozoStudioPlugin.StudioTabSpec;
+import sozo.sozostudio.plugin.StudioSession;
+import sozo.sozostudio.plugin.StudioSession.PackOutcomeSummary;
+
+/**
+ * Pure game-agnostic REST router and Sylph A/B proxy/embed handler for {@link SozoStudioServer}.
+ *
+ * <p>Handles Core endpoints ({@code /api/status}, {@code /api/plugin}, {@code /api/palettes/*},
+ * {@code /api/pack-and-reload}, {@code /api/sylph/*}, {@code /api/sylph-b/*}, {@code
+ * /embed/sylph-a/*}, {@code /embed/sylph-b/*}) and delegates all game-specific endpoints to the
+ * active {@link StudioSession}.
+ */
+public final class StudioApiHandlers {
+  private static final Duration SYLPH_CONNECT_TIMEOUT = Duration.ofSeconds(5);
+  private static final Duration SYLPH_REQUEST_TIMEOUT = Duration.ofSeconds(30);
+
+  /**
+   * Explicit allowlist of safe Sylph Web {@code /api/tool} invocations (playtest, observation,
+   * screenshots, state save/reload, CGRAM memory edits, ROM hot-reload, and read-only
+   * introspection).
+   */
+  public static final Set<String> SAFE_SYLPH_TOOLS =
+      Collections.unmodifiableSet(
+          new LinkedHashSet<>(
+              Arrays.asList(
+                  "sylph_help",
+                  "sylph_prescan",
+                  "sylph_rom_map",
+                  "sylph_text",
+                  "sylph_step",
+                  "sylph_sim",
+                  "sylph_plan",
+                  "sylph_run_until",
+                  "sylph_perf",
+                  "sylph_probe",
+                  "sylph_state",
+                  "sylph_timetravel",
+                  "sylph_observe",
+                  "sylph_screenshot",
+                  "sylph_audio",
+                  "sylph_cpu",
+                  "sylph_read",
+                  "sylph_diff",
+                  "sylph_kb",
+                  "sylph_oam",
+                  "sylph_map",
+                  "sylph_assets",
+                  "sylph_inspect_point",
+                  "sylph_disasm",
+                  "sylph_decompile",
+                  "sylph_xrefs",
+                  "sylph_functions",
+                  "sylph_structs",
+                  "sylph_mode",
+                  "sylph_mem",
+                  "sylph_reload_rom")));
+
+  private final CoreStudioHost host;
+  private final String sylphBaseUrl;
+  private final String sylphCompareBaseUrl;
+  private final String sylphPassword;
+  private final HttpClient httpClient;
+
+  StudioApiHandlers(CoreStudioHost host) {
+    this.host = Objects.requireNonNull(host, "host");
+    this.sylphBaseUrl = normalizeBaseUrl(host.config().sylphUrl());
+    this.sylphCompareBaseUrl = normalizeBaseUrl(host.config().sylphCompareUrl());
+    this.sylphPassword = host.config().sylphPassword();
+    if (this.sylphBaseUrl != null || this.sylphCompareBaseUrl != null) {
+      this.httpClient = HttpClient.newBuilder().connectTimeout(SYLPH_CONNECT_TIMEOUT).build();
+    } else {
+      this.httpClient = null;
+    }
+  }
+
+  private static String normalizeBaseUrl(String rawUrl) {
+    if (rawUrl == null || rawUrl.isBlank()) {
+      return null;
+    }
+    String trimmed = rawUrl.trim();
+    while (trimmed.endsWith("/")) {
+      trimmed = trimmed.substring(0, trimmed.length() - 1);
+    }
+    return trimmed;
+  }
+
+  void handle(HttpExchange exchange) throws IOException {
+    String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+    String rawPath = exchange.getRequestURI().getRawPath();
+    if (rawPath == null) {
+      sendError(exchange, 400, "Missing request path");
+      return;
+    }
+    if (rawPath.length() > 1 && rawPath.endsWith("/")) {
+      rawPath = rawPath.substring(0, rawPath.length() - 1);
+    }
+    String[] segs = splitPath(rawPath);
+    if (segs.length < 2 || !"api".equals(segs[0])) {
+      sendError(exchange, 404, "Unknown endpoint: " + rawPath);
+      return;
+    }
+
+    try {
+      dispatch(exchange, method, rawPath, segs);
+    } catch (MethodHandledException ignored) {
+      // 405 response already sent
+    } catch (BadRequestException e) {
+      sendError(exchange, 400, e.getMessage());
+    } catch (IllegalArgumentException | JsonException e) {
+      sendError(exchange, 400, e.getMessage());
+    } catch (IOException e) {
+      sendError(exchange, 500, e.getMessage() != null ? e.getMessage() : "I/O error");
+    } catch (RuntimeException e) {
+      sendError(exchange, 500, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+    }
+  }
+
+  private void dispatch(HttpExchange exchange, String method, String rawPath, String[] segs)
+      throws IOException {
+    String root = segs[1];
+    switch (root) {
+      case "status" -> {
+        if (segs.length == 2) {
+          requireMethod(exchange, method, "GET");
+          handleStatus(exchange);
+          return;
+        }
+      }
+      case "plugin" -> {
+        if (segs.length == 2) {
+          requireMethod(exchange, method, "GET");
+          handlePlugin(exchange);
+          return;
+        }
+      }
+      case "palettes" -> {
+        if (segs.length == 2) {
+          requireMethod(exchange, method, "GET");
+          handleListPalettes(exchange);
+          return;
+        }
+        String palId = decodeSegment(segs[2]);
+        if (segs.length == 3) {
+          if ("GET".equals(method)) {
+            handleGetPalette(exchange, palId);
+            return;
+          }
+          if ("POST".equals(method)) {
+            handleSavePalette(exchange, palId);
+            return;
+          }
+          exchange.getResponseHeaders().set("Allow", "GET, POST");
+          sendError(exchange, 405, "Method not allowed: " + method);
+          return;
+        }
+        if (segs.length == 4 && "poke".equals(segs[3])) {
+          requireMethod(exchange, method, "POST");
+          handlePokePalette(exchange, palId);
+          return;
+        }
+      }
+      case "pack-and-reload" -> {
+        if (segs.length == 2) {
+          requireMethod(exchange, method, "POST");
+          handlePackAndReload(exchange);
+          return;
+        }
+      }
+      case "sylph" -> {
+        if (segs.length == 3 && "tool".equals(segs[2])) {
+          requireMethod(exchange, method, "POST");
+          handleSylphTool(exchange, sylphBaseUrl);
+          return;
+        }
+        if (segs.length == 3 && "status".equals(segs[2])) {
+          requireMethod(exchange, method, "GET");
+          handleSylphStatus(exchange, sylphBaseUrl);
+          return;
+        }
+        if (segs.length == 3 && "frame.png".equals(segs[2])) {
+          requireMethod(exchange, method, "GET");
+          handleSylphFrame(exchange, sylphBaseUrl);
+          return;
+        }
+        if (segs.length == 3 && "sync-ab".equals(segs[2])) {
+          requireMethod(exchange, method, "POST");
+          handleSylphSyncAb(exchange);
+          return;
+        }
+      }
+      case "sylph-b" -> {
+        if (segs.length == 3 && "tool".equals(segs[2])) {
+          requireMethod(exchange, method, "POST");
+          handleSylphTool(exchange, sylphCompareBaseUrl);
+          return;
+        }
+        if (segs.length == 3 && "status".equals(segs[2])) {
+          requireMethod(exchange, method, "GET");
+          handleSylphStatus(exchange, sylphCompareBaseUrl);
+          return;
+        }
+        if (segs.length == 3 && "frame.png".equals(segs[2])) {
+          requireMethod(exchange, method, "GET");
+          handleSylphFrame(exchange, sylphCompareBaseUrl);
+          return;
+        }
+      }
+      default -> {
+        // Delegate to active game studio plugin session below
+      }
+    }
+
+    if (host.session().handleApi(exchange, method, rawPath, segs)) {
+      return;
+    }
+    sendError(exchange, 404, "Unknown endpoint: " + rawPath);
+  }
+
+  // ------------------------------------------------------------------ core handlers
+
+  private void handleStatus(HttpExchange exchange) throws IOException {
+    SozoStudioServer.Config cfg = host.config();
+    PluginSnapshot plugin = host.gamePlugin();
+    SozoStudioPlugin studioPlugin = host.studioPlugin();
+
+    JsonObject.Builder b =
+        JsonObject.builder()
+            .put("build_dir", cfg.buildDir().toAbsolutePath().normalize().toString())
+            .put("has_kintsugi", host.hasKintsugi())
+            .put("kintsugi_dir", cfg.kintsugiDir().toAbsolutePath().normalize().toString())
+            .put("maps_dir", cfg.mapsDir().toAbsolutePath().normalize().toString())
+            .put("mods_dir", cfg.modsDir().toAbsolutePath().normalize().toString())
+            .put("ok", true)
+            .put("plugin_capabilities", JsonArray.ofStrings(plugin.enabledCapabilities()))
+            .put("plugin_display_name", plugin.displayName())
+            .put("plugin_id", plugin.id())
+            .put("project_dir", cfg.projectDir().toAbsolutePath().normalize().toString())
+            .put("safe_sylph_tools", JsonArray.ofStrings(SAFE_SYLPH_TOOLS))
+            .put("sprites_dir", cfg.spritesDir().toAbsolutePath().normalize().toString())
+            .put("studio_plugin", encodeStudioPlugin(studioPlugin))
+            .put("sylph_compare_enabled", sylphCompareBaseUrl != null)
+            .put("sylph_compare_url", nullableString(sylphCompareBaseUrl))
+            .put("sylph_enabled", sylphBaseUrl != null)
+            .put("sylph_password_configured", sylphPassword != null)
+            .put("sylph_url", nullableString(sylphBaseUrl))
+            .put("version", SozoStudioServer.VERSION);
+
+    host.session().enrichStatus(b);
+    sendJson(exchange, 200, b.build());
+  }
+
+  private void handlePlugin(HttpExchange exchange) throws IOException {
+    PluginSnapshot p = host.gamePlugin();
+    SozoStudioPlugin studioPlugin = host.studioPlugin();
+    JsonObject caps =
+        JsonObject.builder()
+            .put("map", p.map())
+            .put("script", p.script())
+            .put("sprite", p.sprite())
+            .put("text", p.text())
+            .build();
+    sendJson(
+        exchange,
+        200,
+        JsonObject.builder()
+            .put("available_plugins", JsonArray.ofStrings(p.availablePlugins()))
+            .put("capabilities", caps)
+            .put("display_name", p.displayName())
+            .put("enabled_capabilities", JsonArray.ofStrings(p.enabledCapabilities()))
+            .put("id", p.id())
+            .put("ok", true)
+            .put("revisions", JsonArray.ofStrings(p.revisions()))
+            .put("studio_plugin", encodeStudioPlugin(studioPlugin))
+            .build());
+  }
+
+  private static JsonObject encodeStudioPlugin(SozoStudioPlugin sp) {
+    JsonArray.Builder tabs = JsonArray.builder();
+    for (StudioTabSpec t : sp.tabs()) {
+      tabs.add(
+          JsonObject.builder()
+              .put("description", t.description())
+              .put("id", t.id())
+              .put("key", t.shortcutKey())
+              .put("label", t.label())
+              .build());
+    }
+    JsonArray.Builder pals = JsonArray.builder();
+    for (PaletteTarget pt : sp.featuredPalettes()) {
+      pals.add(
+          JsonObject.builder()
+              .put("default_cgram_start", pt.defaultCgramStart())
+              .put("id", pt.id())
+              .put("label", pt.label())
+              .put("notes", pt.notes())
+              .put("src_start_color", pt.srcStartColor())
+              .put("sync_extra", pt.syncExtra())
+              .build());
+    }
+    return JsonObject.builder()
+        .put("brand_accent", sp.brandAccent())
+        .put("budget_notes", JsonArray.ofStrings(sp.budgetNotes()))
+        .put("featured_palettes", pals.build())
+        .put("game_id", sp.gameId())
+        .put("studio_title", sp.studioTitle())
+        .put("subtitle", sp.subtitle())
+        .put("tabs", tabs.build())
+        .build();
+  }
+
+  // ------------------------------------------------------------------ palettes
+
+  private void handleListPalettes(HttpExchange exchange) throws IOException {
+    List<PaletteSummary> list = host.paletteStore().listPalettes();
+    JsonArray.Builder arr = JsonArray.builder();
+    for (PaletteSummary p : list) {
+      arr.add(
+          JsonObject.builder()
+              .put("color_count", p.colorCount())
+              .put("default_cgram_start", p.defaultCgramStart())
+              .put("featured", p.featured())
+              .put("id", p.id())
+              .put("label", p.label())
+              .put("notes", p.notes())
+              .put("row_count", p.rowCount())
+              .put("src_start_color", p.srcStartColor())
+              .put("sync_extra", p.syncExtra())
+              .build());
+    }
+    sendJson(
+        exchange,
+        200,
+        JsonObject.builder().put("count", list.size()).put("palettes", arr.build()).build());
+  }
+
+  private void handleGetPalette(HttpExchange exchange, String palId) throws IOException {
+    PaletteData data = host.paletteStore().loadPalette(palId);
+    if (data == null) {
+      sendError(exchange, 404, "Palette not found: " + palId);
+      return;
+    }
+    sendJson(exchange, 200, encodePaletteData(data));
+  }
+
+  private void handleSavePalette(HttpExchange exchange, String palId) throws IOException {
+    JsonObject body = parseJsonBody(exchange);
+    JsonArray rowsArr = body.getArray("rows");
+    boolean syncExtra =
+        body.getOptionalBool("sync_extra", body.getOptionalBool("sync_will_cycles", false));
+    List<List<Integer>> rows = parsePaletteRows(rowsArr);
+    PaletteData saved = host.paletteStore().savePalette(palId, rows);
+    if (saved == null) {
+      sendError(exchange, 404, "Palette not found: " + palId);
+      return;
+    }
+    host.session().afterPaletteSaved(palId, rows, syncExtra);
+    sendJson(exchange, 200, encodePaletteData(saved));
+  }
+
+  private void handlePokePalette(HttpExchange exchange, String palId) throws IOException {
+    JsonObject body = parseOptionalJsonBody(exchange);
+    String targetSel = body != null ? body.getOptionalString("target") : null;
+    String baseUrl = resolveTargetSylphUrl(targetSel);
+    if (baseUrl == null || httpClient == null) {
+      sendError(exchange, 503, "Target Sylph Web server is not configured");
+      return;
+    }
+    PaletteData diskData = host.paletteStore().loadPalette(palId);
+    if (diskData == null && (body == null || body.getOptionalArray("rows") == null)) {
+      sendError(exchange, 404, "Palette not found: " + palId);
+      return;
+    }
+    List<List<Integer>> rows =
+        (body != null && body.getOptionalArray("rows") != null)
+            ? parsePaletteRows(body.getArray("rows"))
+            : diskData.rows();
+    int cgramStart =
+        body != null && body.containsKey("cgram_start")
+            ? body.getInt("cgram_start")
+            : (diskData != null ? diskData.defaultCgramStart() : 16);
+    int rowIndex = body != null && body.containsKey("row_index") ? body.getInt("row_index") : -1;
+
+    StringBuilder hexBytes = new StringBuilder();
+    int startColor = cgramStart;
+    int colorCount = 0;
+    if (rowIndex >= 0 && rowIndex < rows.size()) {
+      startColor = cgramStart + rowIndex * 16;
+      for (int c : rows.get(rowIndex)) {
+        appendLe16Hex(hexBytes, c & 0x7FFF);
+        colorCount++;
+      }
+    } else {
+      for (List<Integer> r : rows) {
+        for (int c : r) {
+          appendLe16Hex(hexBytes, c & 0x7FFF);
+          colorCount++;
+        }
+      }
+    }
+    int byteAddr = (startColor & 0xFF) * 2;
+    JsonObject toolReq =
+        JsonObject.builder()
+            .put("tool", "sylph_mem")
+            .put(
+                "args",
+                JsonObject.builder()
+                    .put("addr", byteAddr)
+                    .put("hex", hexBytes.toString())
+                    .put("op", "write")
+                    .put("space", "cgram")
+                    .build())
+            .build();
+    HttpResponse<byte[]> resp =
+        sendSylphPost(baseUrl, "/api/tool", JsonCanonical.formatCompactBytes(toolReq));
+    sendJson(
+        exchange,
+        resp.statusCode(),
+        JsonObject.builder()
+            .put("byte_addr", byteAddr)
+            .put("cgram_start", startColor)
+            .put("color_count", colorCount)
+            .put("ok", resp.statusCode() >= 200 && resp.statusCode() < 300)
+            .put("sylph_status", resp.statusCode())
+            .put("target_url", baseUrl)
+            .build());
+  }
+
+  private void handlePackAndReload(HttpExchange exchange) throws IOException {
+    JsonObject body = parseOptionalJsonBody(exchange);
+    Optional<PackOutcomeSummary> packed = host.session().packRom(body);
+    if (packed.isEmpty()) {
+      sendError(exchange, 501, "Active studio plugin does not implement ROM packing");
+      return;
+    }
+    PackOutcomeSummary pr = packed.get();
+    String outRomPath = pr.outputRom().toAbsolutePath().normalize().toString();
+    String targetSel = body != null ? body.getOptionalString("target") : null;
+
+    String baseUrl = resolveTargetSylphUrl(targetSel);
+    boolean reloaded = false;
+    int reloadStatus = 0;
+    String reloadError = null;
+    if (baseUrl != null && httpClient != null) {
+      JsonObject reloadReq =
+          JsonObject.builder()
+              .put("tool", "sylph_reload_rom")
+              .put(
+                  "args",
+                  JsonObject.builder()
+                      .put("allow_rom_mismatch", true)
+                      .put("keep_state", true)
+                      .put("path", outRomPath)
+                      .build())
+              .build();
+      try {
+        HttpResponse<byte[]> resp =
+            sendSylphPost(baseUrl, "/api/tool", JsonCanonical.formatCompactBytes(reloadReq));
+        reloadStatus = resp.statusCode();
+        reloaded = reloadStatus >= 200 && reloadStatus < 300;
+        if (!reloaded) {
+          reloadError = new String(resp.body(), StandardCharsets.UTF_8);
+        }
+      } catch (IOException e) {
+        reloadError = e.getMessage();
+      }
+    }
+
+    sendJson(
+        exchange,
+        200,
+        JsonObject.builder()
+            .put("checksum_hex", String.format(Locale.ROOT, "0x%04X", pr.checksum() & 0xFFFF))
+            .put("checksum_valid", pr.checksumValid())
+            .put("elapsed_ms", pr.elapsedMs())
+            .put("ok", true)
+            .put("output_rom", outRomPath)
+            .put("reload_error", nullableString(reloadError))
+            .put("reload_status", reloadStatus)
+            .put("reloaded", reloaded)
+            .put("sha256", pr.sha256())
+            .put("size_bytes", pr.sizeBytes())
+            .put("target_url", nullableString(baseUrl))
+            .build());
+  }
+
+  // ------------------------------------------------------------------ sylph proxy & embed
+
+  private void handleSylphSyncAb(HttpExchange exchange) throws IOException {
+    if (sylphBaseUrl == null || sylphCompareBaseUrl == null || httpClient == null) {
+      sendError(
+          exchange,
+          503,
+          "A/B state sync requires both --sylph-url (A) and --sylph-compare-url (B)");
+      return;
+    }
+    Path tmpState = Files.createTempFile("sozo-studio-sync-ab-", ".state");
+    try {
+      String statePath = tmpState.toAbsolutePath().normalize().toString();
+      JsonObject exportReq =
+          JsonObject.builder()
+              .put("tool", "sylph_state")
+              .put("args", JsonObject.builder().put("op", "export").put("slot", statePath).build())
+              .build();
+      HttpResponse<byte[]> expResp =
+          sendSylphPost(sylphBaseUrl, "/api/tool", JsonCanonical.formatCompactBytes(exportReq));
+      if (expResp.statusCode() < 200 || expResp.statusCode() >= 300) {
+        sendError(exchange, 502, "Failed to export state from Sylph A (" + expResp.statusCode() + ")");
+        return;
+      }
+
+      JsonObject importReq =
+          JsonObject.builder()
+              .put("tool", "sylph_state")
+              .put(
+                  "args",
+                  JsonObject.builder()
+                      .put("allow_rom_mismatch", true)
+                      .put("op", "import")
+                      .put("slot", statePath)
+                      .build())
+              .build();
+      HttpResponse<byte[]> impResp =
+          sendSylphPost(
+              sylphCompareBaseUrl, "/api/tool", JsonCanonical.formatCompactBytes(importReq));
+      if (impResp.statusCode() < 200 || impResp.statusCode() >= 300) {
+        sendError(exchange, 502, "Failed to import state into Sylph B (" + impResp.statusCode() + ")");
+        return;
+      }
+
+      JsonObject stepReq =
+          JsonObject.builder()
+              .put("tool", "sylph_step")
+              .put("args", JsonObject.builder().put("frames", 2).build())
+              .build();
+      sendSylphPost(sylphCompareBaseUrl, "/api/tool", JsonCanonical.formatCompactBytes(stepReq));
+
+      sendJson(
+          exchange,
+          200,
+          JsonObject.builder()
+              .put("ok", true)
+              .put("sylph_a", sylphBaseUrl)
+              .put("sylph_b", sylphCompareBaseUrl)
+              .build());
+    } finally {
+      Files.deleteIfExists(tmpState);
+    }
+  }
+
+  private void handleSylphTool(HttpExchange exchange, String targetBaseUrl) throws IOException {
+    if (targetBaseUrl == null || httpClient == null) {
+      sendError(exchange, 503, "Sylph Web proxy is disabled for this target");
+      return;
+    }
+    byte[] rawBody = readBodyBytes(exchange);
+    if (rawBody.length == 0) {
+      sendError(exchange, 400, "Empty request body");
+      return;
+    }
+    String bodyText = new String(rawBody, StandardCharsets.UTF_8);
+    String tool = extractToolName(bodyText);
+    if (tool == null || tool.isBlank()) {
+      sendError(exchange, 400, "Request body must be a JSON object containing string field \"tool\"");
+      return;
+    }
+    if (!SAFE_SYLPH_TOOLS.contains(tool)) {
+      sendError(exchange, 403, "Sylph tool is not in the Studio safe proxy allowlist: " + tool);
+      return;
+    }
+    try {
+      HttpResponse<byte[]> resp = sendSylphPost(targetBaseUrl, "/api/tool", rawBody);
+      String ct = resp.headers().firstValue("Content-Type").orElse("application/json; charset=utf-8");
+      sendBytes(exchange, resp.statusCode(), ct, resp.body());
+    } catch (IOException e) {
+      sendError(exchange, 502, "Failed to reach Sylph Web at " + targetBaseUrl + ": " + e.getMessage());
+    }
+  }
+
+  private void handleSylphStatus(HttpExchange exchange, String targetBaseUrl) throws IOException {
+    if (targetBaseUrl == null || httpClient == null) {
+      sendError(exchange, 503, "Sylph Web proxy is disabled for this target");
+      return;
+    }
+    proxySylphGet(exchange, targetBaseUrl, "/api/status", "application/json; charset=utf-8");
+  }
+
+  private void handleSylphFrame(HttpExchange exchange, String targetBaseUrl) throws IOException {
+    if (targetBaseUrl == null || httpClient == null) {
+      sendError(exchange, 503, "Sylph Web proxy is disabled for this target");
+      return;
+    }
+    proxySylphGet(exchange, targetBaseUrl, "/frame.png", "image/png");
+  }
+
+  void handleSylphEmbed(HttpExchange exchange, boolean isCompare) throws IOException {
+    String targetBaseUrl = isCompare ? sylphCompareBaseUrl : sylphBaseUrl;
+    String mountPrefix = isCompare ? "/embed/sylph-b" : "/embed/sylph-a";
+    if (targetBaseUrl == null || httpClient == null) {
+      sendError(
+          exchange,
+          503,
+          "Sylph " + (isCompare ? "B (compare)" : "A (primary)") + " is not configured");
+      return;
+    }
+    String rawPath = exchange.getRequestURI().getRawPath();
+    String subPath = rawPath.substring(mountPrefix.length());
+    if (subPath.isEmpty()) {
+      subPath = "/";
+    }
+    String rawQuery = exchange.getRequestURI().getRawQuery();
+    String targetUri =
+        targetBaseUrl + subPath + (rawQuery != null && !rawQuery.isEmpty() ? "?" + rawQuery : "");
+    String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+
+    HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(targetUri));
+    if (sylphPassword != null) {
+      rb.header("X-Sylph-Password", sylphPassword);
+    }
+
+    if ("/events".equals(subPath) && "GET".equals(method)) {
+      HttpRequest req = rb.GET().build();
+      try {
+        HttpResponse<InputStream> resp =
+            httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+        String ct =
+            resp.headers().firstValue("Content-Type").orElse("text/event-stream; charset=utf-8");
+        exchange.getResponseHeaders().set("Content-Type", ct);
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(resp.statusCode(), 0);
+        try (InputStream in = resp.body(); OutputStream out = exchange.getResponseBody()) {
+          byte[] buf = new byte[4096];
+          int n;
+          while ((n = in.read(buf)) >= 0) {
+            out.write(buf, 0, n);
+            out.flush();
+          }
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } catch (IOException ignored) {
+        // Client closed SSE stream
+      }
+      return;
+    }
+
+    rb.timeout(SYLPH_REQUEST_TIMEOUT);
+    if ("POST".equals(method)) {
+      byte[] body = readBodyBytes(exchange);
+      String reqCt = exchange.getRequestHeaders().getFirst("Content-Type");
+      if (reqCt != null && !reqCt.isBlank()) {
+        rb.header("Content-Type", reqCt);
+      }
+      rb.POST(HttpRequest.BodyPublishers.ofByteArray(body));
+    } else {
+      rb.GET();
+    }
+
+    try {
+      HttpResponse<byte[]> resp = httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
+      String ct = resp.headers().firstValue("Content-Type").orElse("application/octet-stream");
+      byte[] outBytes = resp.body();
+      if (ct.toLowerCase(Locale.ROOT).contains("text/html")) {
+        String html = new String(outBytes, StandardCharsets.UTF_8);
+        html = rewriteSylphEmbedHtml(html, mountPrefix);
+        outBytes = html.getBytes(StandardCharsets.UTF_8);
+      }
+      sendBytes(exchange, resp.statusCode(), ct, outBytes);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      sendError(exchange, 502, "Sylph Web embed request interrupted");
+    } catch (IOException e) {
+      sendError(exchange, 502, "Failed to reach Sylph Web at " + targetBaseUrl + ": " + e.getMessage());
+    }
+  }
+
+  static String rewriteSylphEmbedHtml(String html, String mountPrefix) {
+    return html.replace("'/api/", "'" + mountPrefix + "/api/")
+        .replace("\"/api/", "\"" + mountPrefix + "/api/")
+        .replace("'/events'", "'" + mountPrefix + "/events'")
+        .replace("\"/events\"", "\"" + mountPrefix + "/events\"")
+        .replace("'/frame.png'", "'" + mountPrefix + "/frame.png'")
+        .replace("\"/frame.png\"", "\"" + mountPrefix + "/frame.png\"");
+  }
+
+  private String resolveTargetSylphUrl(String targetSel) {
+    if ("b".equalsIgnoreCase(targetSel) || "compare".equalsIgnoreCase(targetSel)) {
+      return sylphCompareBaseUrl != null ? sylphCompareBaseUrl : sylphBaseUrl;
+    }
+    if ("a".equalsIgnoreCase(targetSel) || "primary".equalsIgnoreCase(targetSel)) {
+      return sylphBaseUrl;
+    }
+    return sylphCompareBaseUrl != null ? sylphCompareBaseUrl : sylphBaseUrl;
+  }
+
+  private HttpResponse<byte[]> sendSylphPost(String baseUrl, String path, byte[] rawBody)
+      throws IOException {
+    HttpRequest.Builder rb =
+        HttpRequest.newBuilder(URI.create(baseUrl + path))
+            .timeout(SYLPH_REQUEST_TIMEOUT)
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofByteArray(rawBody));
+    if (sylphPassword != null) {
+      rb.header("X-Sylph-Password", sylphPassword);
+    }
+    try {
+      return httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Sylph Web request interrupted", e);
+    }
+  }
+
+  private void proxySylphGet(
+      HttpExchange exchange, String targetBaseUrl, String path, String defaultContentType)
+      throws IOException {
+    URI target = URI.create(targetBaseUrl + path);
+    HttpRequest.Builder rb = HttpRequest.newBuilder(target).timeout(SYLPH_REQUEST_TIMEOUT).GET();
+    if (sylphPassword != null) {
+      rb.header("X-Sylph-Password", sylphPassword);
+    }
+    try {
+      HttpResponse<byte[]> resp = httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
+      String ct = resp.headers().firstValue("Content-Type").orElse(defaultContentType);
+      sendBytes(exchange, resp.statusCode(), ct, resp.body());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      sendError(exchange, 502, "Sylph Web request interrupted");
+    } catch (IOException e) {
+      sendError(exchange, 502, "Failed to reach Sylph Web at " + targetBaseUrl + ": " + e.getMessage());
+    }
+  }
+
+  private static List<List<Integer>> parsePaletteRows(JsonArray rowsArr) {
+    List<List<Integer>> out = new ArrayList<>(rowsArr.size());
+    for (int i = 0; i < rowsArr.size(); i++) {
+      JsonArray rowArr = rowsArr.get(i).asArray();
+      List<Integer> row = new ArrayList<>(rowArr.size());
+      for (int j = 0; j < rowArr.size(); j++) {
+        row.add(CorePaletteStore.parseBgr555Value(rowArr.get(j)));
+      }
+      out.add(row);
+    }
+    return out;
+  }
+
+  private static JsonObject encodePaletteData(PaletteData d) {
+    JsonArray.Builder rows = JsonArray.builder();
+    for (List<Integer> r : d.rows()) {
+      JsonArray.Builder rowJson = JsonArray.builder();
+      for (int c : r) {
+        rowJson.add(new JsonString(String.format(Locale.ROOT, "0x%04x", c & 0x7FFF)));
+      }
+      rows.add(rowJson.build());
+    }
+    return JsonObject.builder()
+        .put("color_count", d.colorCount())
+        .put("default_cgram_start", d.defaultCgramStart())
+        .put("id", d.id())
+        .put("label", d.label())
+        .put("notes", d.notes())
+        .put("ok", true)
+        .put("rows", rows.build())
+        .put("src_start_color", d.srcStartColor())
+        .put("sync_extra", d.syncExtra())
+        .build();
+  }
+
+  private static void appendLe16Hex(StringBuilder sb, int v) {
+    int lo = v & 0xFF;
+    int hi = (v >> 8) & 0xFF;
+    sb.append(String.format(Locale.ROOT, "%02X%02X", lo, hi));
+  }
+
+  static String extractToolName(String json) {
+    try {
+      JsonValue parsed = JsonParser.parse(json);
+      if (!parsed.isObject()) {
+        return null;
+      }
+      return parsed.asObject().getOptionalString("tool");
+    } catch (JsonException ignored) {
+      return scanTopLevelToolField(json);
+    }
+  }
+
+  private static String scanTopLevelToolField(String s) {
+    int n = s.length();
+    int i = skipWs(s, 0);
+    if (i >= n || s.charAt(i) != '{') {
+      return null;
+    }
+    int depth = 0;
+    boolean inString = false;
+    while (i < n) {
+      char c = s.charAt(i);
+      if (inString) {
+        if (c == '\\') {
+          i += 2;
+          continue;
+        }
+        if (c == '"') {
+          inString = false;
+        }
+        i++;
+        continue;
+      }
+      if (c == '{' || c == '[') {
+        depth++;
+        i++;
+      } else if (c == '}' || c == ']') {
+        depth--;
+        i++;
+      } else if (c == '"' && depth == 1) {
+        int[] end = {0};
+        String str = readJsonString(s, i, end);
+        if (str == null) {
+          return null;
+        }
+        int afterKey = skipWs(s, end[0]);
+        if (afterKey < n && s.charAt(afterKey) == ':') {
+          int valStart = skipWs(s, afterKey + 1);
+          if ("tool".equals(str) && valStart < n && s.charAt(valStart) == '"') {
+            int[] valEnd = {0};
+            return readJsonString(s, valStart, valEnd);
+          }
+        }
+        i = end[0];
+      } else if (c == '"') {
+        inString = true;
+        i++;
+      } else {
+        i++;
+      }
+    }
+    return null;
+  }
+
+  private static int skipWs(String s, int i) {
+    while (i < s.length() && Character.isWhitespace(s.charAt(i))) {
+      i++;
+    }
+    return i;
+  }
+
+  private static String readJsonString(String s, int start, int[] outEnd) {
+    StringBuilder sb = new StringBuilder();
+    int i = start + 1;
+    int n = s.length();
+    while (i < n) {
+      char c = s.charAt(i++);
+      if (c == '"') {
+        outEnd[0] = i;
+        return sb.toString();
+      }
+      if (c == '\\') {
+        if (i >= n) {
+          return null;
+        }
+        char esc = s.charAt(i++);
+        switch (esc) {
+          case '"', '\\', '/' -> sb.append(esc);
+          case 'b' -> sb.append('\b');
+          case 'f' -> sb.append('\f');
+          case 'n' -> sb.append('\n');
+          case 'r' -> sb.append('\r');
+          case 't' -> sb.append('\t');
+          case 'u' -> {
+            if (i + 4 > n) {
+              return null;
+            }
+            sb.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
+            i += 4;
+          }
+          default -> {
+            return null;
+          }
+        }
+      } else {
+        sb.append(c);
+      }
+    }
+    return null;
+  }
+}

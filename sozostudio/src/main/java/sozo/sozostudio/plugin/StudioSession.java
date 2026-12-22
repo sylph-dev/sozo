@@ -1,0 +1,59 @@
+package sozo.sozostudio.plugin;
+
+import com.sun.net.httpserver.HttpExchange;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+import sozo.kintsugi.json.JsonObject;
+
+/**
+ * Per-server session created by a {@link SozoStudioPlugin} for a specific project workspace.
+ *
+ * <p>Game studios implement this interface to handle game-specific REST endpoints (maps, tilesets,
+ * sprites, scripts, budgets), enrich {@code GET /api/status}, and provide ROM packing for Core's
+ * one-click {@code POST /api/pack-and-reload}.
+ */
+public interface StudioSession {
+
+  /**
+   * Handles a game-specific {@code /api/...} request.
+   *
+   * @return {@code true} if this session wrote the HTTP response; {@code false} to let Core return
+   *     404.
+   */
+  default boolean handleApi(HttpExchange exchange, String method, String rawPath, String[] segs)
+      throws IOException {
+    return false;
+  }
+
+  /** Appends game-specific status fields (counts, budget summary, etc.) to {@code GET /api/status}. */
+  default void enrichStatus(JsonObject.Builder statusBuilder) throws IOException {}
+
+  /**
+   * Packs the workspace ROM for Core's {@code POST /api/pack-and-reload}.
+   *
+   * @param requestBody optional JSON request body (may be {@code null})
+   * @return summary of the packed ROM, or {@link Optional#empty()} if packing is unsupported
+   */
+  default Optional<PackOutcomeSummary> packRom(JsonObject requestBody) throws IOException {
+    return Optional.empty();
+  }
+
+  /** Optional hook invoked after Core's generic BGR555 Palette Lab writes a palette JSON to disk. */
+  default void afterPaletteSaved(String paletteId, List<List<Integer>> rows, boolean syncExtra)
+      throws IOException {}
+
+  /** Optional CLI startup lines printed by {@code SozoStudioCli}. */
+  default void printStartupSummary(PrintStream out) throws IOException {}
+
+  /** Minimal game-agnostic summary of a packed ROM returned to Core for hot-reloading. */
+  record PackOutcomeSummary(
+      Path outputRom,
+      long sizeBytes,
+      int checksum,
+      boolean checksumValid,
+      String sha256,
+      long elapsedMs) {}
+}

@@ -1,0 +1,48 @@
+# Build & tooling outputs
+.gradle/
+**/build/
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+*.log
+
+# IDE / OS metadata
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+.DS_Store
+
+# Lifted projects, runtime bundles, and local test fixtures (contain copyrighted game data)
+/out/
+/lifted/
+/bundle/
+/bundles/
+*.kgb
+*.kgb.tmp*
+.kintsugi/
+.kintsugi-lift-*
+*.kintsugi/
+golden/
+private-testdata/
+
+# SNES ROM images, saves, save states, and raw extracted binary assets
+*.[sS][fF][cC]
+*.[sS][mM][cC]
+*.[sS][wW][cC]
+*.[fF][iI][gG]
+*.[bB][iI][nN]
+*.[rR][oO][mM]
+*.[sS][rR][mM]
+*.state
+*.gstate
+*.spc
+*.brr
+*.chr
+*.chr8
+*.pal
+*.ipl

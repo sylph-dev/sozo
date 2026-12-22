@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sozo Studio — SNES Core Authoring Host</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span id="brand-mark" class="brand-mark" aria-hidden="true"></span>
+      <span id="brand-name" class="brand-name">SOZO STUDIO</span>
+      <span id="brand-subtitle" class="badge badge-muted">SNES Core</span>
+      <span id="app-version" class="badge badge-muted">0.1.0</span>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Studio views">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="palettes" id="tab-btn-palettes">
+        <span class="tab-key">1</span> Palette &amp; Lighting Lab
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="compare" id="tab-btn-compare">
+        <span class="tab-key">2</span> Live Play &amp; A/B
+      </button>
+    </nav>
+
+    <div class="topbar-status">
+      <span id="status-project" class="status-path mono" title="">Loading…</span>
+      <button id="btn-refresh-all" class="btn btn-sm" title="Reload studio status">Reload</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- ==================== TAB 1: PALETTE & LIGHTING LAB ==================== -->
+    <section id="tab-palettes" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-palettes">
+      <aside class="sidebar sidebar-left">
+        <div class="panel-header">
+          <h2>BGR555 Palettes</h2>
+          <span id="pal-count-badge" class="badge badge-muted">0</span>
+        </div>
+        <div class="panel-pad">
+          <input id="pal-search" class="input" type="search" placeholder="Filter palette id…">
+        </div>
+        <div id="pal-list" class="scroll-list"></div>
+      </aside>
+
+      <div class="stage-column">
+        <div class="toolbar">
+          <div class="tool-group">
+            <span class="tool-label">Target Sylph</span>
+            <select id="pal-sylph-target" class="select select-sm">
+              <option value="auto" selected>Auto (B if compare else A)</option>
+              <option value="a">Sylph A (Primary)</option>
+              <option value="b">Sylph B (Compare)</option>
+            </select>
+          </div>
+          <div class="tool-group">
+            <label class="chip-toggle chip-green">
+              <input type="checkbox" id="pal-auto-poke" checked><span>Auto-Poke CGRAM (0 ms)</span>
+            </label>
+          </div>
+          <div class="tool-group toolbar-right">
+            <button id="pal-btn-reset" class="btn btn-sm" disabled>Reset</button>
+            <button id="pal-btn-poke" class="btn btn-sm" disabled>Live Poke CGRAM</button>
+            <button id="pal-btn-save" class="btn btn-primary btn-sm" disabled>Save IR</button>
+            <button id="pal-btn-pack-reload" class="btn btn-primary btn-sm" disabled>Pack &amp; Hot-Reload</button>
+          </div>
+        </div>
+
+        <div class="pal-stage">
+          <div id="pal-empty" class="empty-state">
+            <h3>Palette &amp; Lighting Lab</h3>
+            <p>Select a BGR555 palette from <code>ir/kintsugi/palettes/</code> to edit swatches and poke CGRAM live in Sylph.</p>
+          </div>
+          <div id="pal-editor-wrap" class="hidden">
+            <div class="pal-meta-bar">
+              <div>
+                <div id="pal-title" class="strong"></div>
+                <div id="pal-notes" class="muted small"></div>
+              </div>
+              <div class="row-gap">
+                <label class="tool-label" for="pal-cgram-start">CGRAM Start</label>
+                <input id="pal-cgram-start" class="input mono" style="width:76px" type="number" min="0" max="255" value="16">
+              </div>
+            </div>
+            <div id="pal-rows-grid" class="pal-rows-grid"></div>
+          </div>
+        </div>
+
+        <div class="statusbar mono">
+          <span id="pal-status-sel">Swatch: —</span>
+          <span id="pal-status-poke" class="statusbar-right">Ready</span>
+        </div>
+      </div>
+
+      <aside class="sidebar sidebar-right">
+        <div class="panel-header">
+          <h2>Swatch &amp; Lighting</h2>
+          <span id="pal-sel-badge" class="badge badge-muted">—</span>
+        </div>
+        <div class="panel-pad stack-sm">
+          <div class="row-gap">
+            <input id="pal-color-picker" type="color" value="#38bdf8" style="width:48px;height:36px;border:none;background:none;cursor:pointer;">
+            <div class="stack-xs" style="flex:1">
+              <label class="tool-label" for="pal-bgr-input">15-bit BGR555</label>
+              <input id="pal-bgr-input" class="input mono" type="text" value="0x0000" maxlength="6">
+            </div>
+          </div>
+          <hr class="sep">
+          <div class="tool-label">Quick Lighting Adjust</div>
+          <div class="seg-control">
+            <button id="pal-scope-row" class="seg-btn active" data-pal-scope="row">Selected Row</button>
+            <button id="pal-scope-all" class="seg-btn" data-pal-scope="all">Whole Palette</button>
+          </div>
+          <label class="slider-row">
+            <span>Saturation <strong id="pal-sat-val" class="mono">0%</strong></span>
+            <input id="pal-sat-slider" type="range" min="-60" max="60" value="0">
+          </label>
+          <label class="slider-row">
+            <span>Brightness <strong id="pal-bri-val" class="mono">0%</strong></span>
+            <input id="pal-bri-slider" type="range" min="-40" max="40" value="0">
+          </label>
+          <label class="slider-row">
+            <span>Warmth <strong id="pal-warm-val" class="mono">0</strong></span>
+            <input id="pal-warm-slider" type="range" min="-30" max="30" value="0">
+          </label>
+          <div class="row-gap">
+            <button id="pal-btn-commit-grade" class="btn btn-sm" style="flex:1">Commit Sliders</button>
+            <button id="pal-btn-zero-grade" class="btn btn-sm">Zero</button>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- ==================== TAB 2: LIVE PLAY & A/B COMPARATOR ==================== -->
+    <section id="tab-compare" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-compare">
+      <div class="stage-column" style="flex:1">
+        <div class="toolbar">
+          <div class="tool-group">
+            <span class="tool-label">Mode</span>
+            <div class="seg-control">
+              <button class="seg-btn active" data-cmp-mode="wipe" id="cmp-mode-wipe">Split-Wipe</button>
+              <button class="seg-btn" data-cmp-mode="side" id="cmp-mode-side">Side-by-Side</button>
+              <button class="seg-btn" data-cmp-mode="flip" id="cmp-mode-flip">A/B Flip (Tab)</button>
+            </div>
+          </div>
+          <div class="tool-group" id="cmp-wipe-group">
+            <span class="tool-label">Wipe</span>
+            <input id="cmp-wipe-slider" type="range" min="0" max="100" value="50" style="width:140px;">
+            <span id="cmp-wipe-pct" class="mono small">50%</span>
+          </div>
+          <div class="tool-group">
+            <label class="chip-toggle chip-green">
+              <input type="checkbox" id="cmp-lockstep-toggle" checked><span>Lockstep Keys</span>
+            </label>
+            <button id="cmp-btn-flip-now" class="btn btn-sm hidden">Showing: A</button>
+          </div>
+          <div class="tool-group toolbar-right">
+            <button id="cmp-btn-load-iframes" class="btn btn-sm">Connect Live</button>
+            <button id="cmp-btn-sync-ab" class="btn btn-sm">Sync State A → B</button>
+            <button id="cmp-btn-pack-reload-b" class="btn btn-primary btn-sm">Pack &amp; Hot-Reload B</button>
+            <button id="cmp-btn-snapshot" class="btn btn-sm">Snapshot A/B PNG</button>
+          </div>
+        </div>
+
+        <div id="cmp-stage" class="cmp-stage" tabindex="0">
+          <div id="cmp-unconfigured" class="empty-state hidden">
+            <h3>Embedded Sylph Live Play &amp; A/B Comparator</h3>
+            <p>Start with <code>--sylph-url</code> (Sylph A) and optional <code>--sylph-compare-url</code> (Sylph B) + <code>--sylph-password</code>.</p>
+          </div>
+          <div id="cmp-viewport" class="cmp-viewport mode-wipe">
+            <div class="cmp-pane cmp-pane-a" id="cmp-pane-a">
+              <div class="cmp-tag cmp-tag-a">A · Primary</div>
+              <iframe id="cmp-iframe-a" class="cmp-iframe" title="Sylph A"></iframe>
+            </div>
+            <div class="cmp-pane cmp-pane-b" id="cmp-pane-b">
+              <div class="cmp-tag cmp-tag-b">B · Compare</div>
+              <iframe id="cmp-iframe-b" class="cmp-iframe" title="Sylph B"></iframe>
+            </div>
+            <div id="cmp-wipe-handle" class="cmp-wipe-handle">
+              <div class="cmp-wipe-knob">◄ ►</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="statusbar mono">
+          <span id="cmp-status-a">Sylph A: —</span>
+          <span id="cmp-status-b">Sylph B: —</span>
+          <span class="statusbar-right">Arrows, Z/X/A/S, Enter, Tab=Flip</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

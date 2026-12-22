@@ -1,0 +1,28 @@
+# Safety net for the whole repo: never commit ROMs, saves, save states, patches, DBs, or build output.
+roms/
+*.[sS][fF][cC]
+*.[sS][mM][cC]
+*.[sS][wW][cC]
+*.[fF][iI][gG]
+*.[sS][rR][mM]
+*.state
+*.gstate
+*.bps
+*.sqlite
+*.sqlite3
+*.db
+**/build/
+**/.gradle/
+.cache/
+.gradle/
+.idea/
+*.iml
+.DS_Store
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+kataribe/data/
+# Editor swap/backup files
+.*.sw?
+*~
+.*.un~

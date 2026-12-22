@@ -1,0 +1,127 @@
+{
+  "conflict_rules": [
+    "Higher tier strictly overrides lower tier (A > B > C > D); Tier D is never canon.",
+    "Within Tier A, A-JP governs authorial world-truth intent (canon_jp), while A-US governs player-facing surface terminology on the localized target ROM (surface_us).",
+    "Within Tier B, contemporary developer/publisher records outrank retrospective interviews when contradicted by Tier A ROM text or contemporary statements.",
+    "When a Tier B manual summary simplifies or conflicts with Tier A in-game dialogue, Tier A wins and the nuance is recorded in notes.",
+    "Unverified facts derived only from Tier D secondary translations carry verified=false and emit warnings on contested cross-region nuances until confirmed against a user-owned ROM dump.",
+    "Proper nouns absent from in-game text take Tier B official guide spellings for the active layer."
+  ],
+  "format": "kataribe-seed/0",
+  "kind": "canon_tiers",
+  "layer_policies": {
+    "both": {
+      "default_alias_surface": "surface_us",
+      "description": "Report divergences across both surface_us and canon_jp layers without suppressing either; used for auditing and bilingual lore inspection.",
+      "flag_jp_leaks": "warn",
+      "flag_na_censorship_terms": "warn",
+      "flag_unverified_jp_divergences": "warn",
+      "forbidden_in_us_severity": "warn",
+      "truth_authority": "A-JP"
+    },
+    "canon_jp": {
+      "default_alias_surface": "canon_jp",
+      "description": "Restoration / original-intent-aligned mode. Enforces authorial Japanese world-truth (A-JP) and allows JP-intent terminology while checking against regional leaks and non-canon claims.",
+      "flag_jp_leaks": "off",
+      "flag_na_censorship_terms": "off",
+      "flag_unverified_jp_divergences": "warn",
+      "forbidden_in_us_severity": "off",
+      "truth_authority": "A-JP"
+    },
+    "surface_us": {
+      "default_alias_surface": "surface_us",
+      "description": "Default mode for mods targeting localized US ROMs. Uses canon_jp for underlying plot logic while enforcing US surface names and tone/register consistency.",
+      "flag_jp_leaks": "error",
+      "flag_na_censorship_terms": "warn",
+      "flag_unverified_jp_divergences": "warn",
+      "forbidden_in_us_severity": "error",
+      "truth_authority": "A-JP"
+    }
+  },
+  "namespace": "generic-1.0",
+  "schema_version": 0,
+  "subtiers": [
+    {
+      "id": "A-JP",
+      "label": "In-game Japanese ROM",
+      "rank": 1,
+      "tier": "A"
+    },
+    {
+      "id": "A-US",
+      "label": "In-game North American ROM",
+      "rank": 2,
+      "tier": "A"
+    },
+    {
+      "id": "A-EU",
+      "label": "In-game PAL/EU ROM",
+      "rank": 3,
+      "tier": "A"
+    },
+    {
+      "id": "B-JP",
+      "label": "Official Japanese publisher/developer material",
+      "rank": 4,
+      "tier": "B"
+    },
+    {
+      "id": "B-US",
+      "label": "Official North American publisher material",
+      "rank": 5,
+      "tier": "B"
+    },
+    {
+      "id": "B-EU",
+      "label": "Official European publisher material",
+      "rank": 6,
+      "tier": "B"
+    },
+    {
+      "id": "C",
+      "label": "Licensed or contemporary secondary press",
+      "rank": 7,
+      "tier": "C"
+    },
+    {
+      "id": "D",
+      "label": "Fan interpretation / secondary wiki / unofficial",
+      "rank": 8,
+      "tier": "D"
+    }
+  ],
+  "tiers": [
+    {
+      "can_block_check": true,
+      "description": "In-game text, visuals, and credits directly shipped by the developer/publisher.",
+      "is_canon": true,
+      "label": "Primary in-game",
+      "rank": 1,
+      "tier": "A"
+    },
+    {
+      "can_block_check": true,
+      "description": "Official external developer or publisher material: instruction manuals, official guides, packaging, official websites, and staff interviews.",
+      "is_canon": true,
+      "label": "Official external",
+      "rank": 2,
+      "tier": "B"
+    },
+    {
+      "can_block_check": false,
+      "description": "Licensed or contemporary secondary coverage: print magazines, previews, reviews, and magazine-bundled guides. Advisory only unless backed by an embedded Tier B interview.",
+      "is_canon": false,
+      "label": "Licensed secondary",
+      "rank": 3,
+      "tier": "C"
+    },
+    {
+      "can_block_check": false,
+      "description": "Fan interpretation, wikis, unofficial translations, and bootlegs. Never canon; kept strictly as provenance pointers for unverified research items.",
+      "is_canon": false,
+      "label": "Non-canon secondary",
+      "rank": 4,
+      "tier": "D"
+    }
+  ]
+}

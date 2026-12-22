@@ -1,0 +1,330 @@
+package sozo.sozostudio;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.nio.file.Path;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import sozo.sozostudio.plugin.SozoStudioPlugin;
+
+/**
+ * Pure game-agnostic embedded HTTP server for Sozo Studio Core. Serves either the active {@link
+ * SozoStudioPlugin}'s bundled Web UI or Core's built-in Palette &amp; A/B Sylph Comparator UI at
+ * {@code /}, along with REST endpoints under {@code /api/} and embedded Sylph reverse proxies under
+ * {@code /embed/sylph-a/*} and {@code /embed/sylph-b/*}.
+ */
+public final class SozoStudioServer implements AutoCloseable {
+  public static final String VERSION = "0.1.0-SNAPSHOT";
+  /** Wildcard dual-stack bind. */
+  public static final String DEFAULT_HOST = "*";
+  public static final int DEFAULT_PORT = 9998;
+  public static final String DEFAULT_SYLPH_URL = "http://127.0.0.1:9999";
+
+  private static final String WEB_RESOURCE_PREFIX = "/sozo/sozostudio/web/";
+  private static final Map<String, String> STATIC_FILES =
+      Map.of(
+          "/", "index.html",
+          "/index.html", "index.html",
+          "/style.css", "style.css",
+          "/app.js", "app.js");
+
+  private final Config config;
+  private final CoreStudioHost host;
+  private final StudioApiHandlers api;
+  private final HttpServer server;
+  private final ExecutorService executor;
+  private volatile boolean started;
+  private volatile boolean stopped;
+
+  /** Immutable server configuration. */
+  public record Config(
+      Path projectDir,
+      Path kintsugiDir,
+      Path mapsDir,
+      Path spritesDir,
+      Path modsDir,
+      Path buildDir,
+      Path namesPath,
+      Path baseRomPath,
+      String host,
+      int port,
+      String sylphUrl,
+      String gameId,
+      String sylphCompareUrl,
+      String sylphPassword) {
+
+    /** Backward-compatible 11-argument constructor (auto game detection, no compare URL). */
+    public Config(
+        Path projectDir,
+        Path kintsugiDir,
+        Path mapsDir,
+        Path spritesDir,
+        Path modsDir,
+        Path buildDir,
+        Path namesPath,
+        Path baseRomPath,
+        String host,
+        int port,
+        String sylphUrl) {
+      this(
+          projectDir,
+          kintsugiDir,
+          mapsDir,
+          spritesDir,
+          modsDir,
+          buildDir,
+          namesPath,
+          baseRomPath,
+          host,
+          port,
+          sylphUrl,
+          "auto",
+          null,
+          null);
+    }
+
+    public Config {
+      Objects.requireNonNull(projectDir, "projectDir");
+      Path proj = projectDir.toAbsolutePath().normalize();
+      projectDir = proj;
+      kintsugiDir =
+          kintsugiDir != null ? kintsugiDir.toAbsolutePath().normalize() : proj.resolve("ir/kintsugi");
+      mapsDir = mapsDir != null ? mapsDir.toAbsolutePath().normalize() : proj.resolve("ir/maps");
+      spritesDir =
+          spritesDir != null ? spritesDir.toAbsolutePath().normalize() : proj.resolve("ir/sprites");
+      modsDir = modsDir != null ? modsDir.toAbsolutePath().normalize() : proj.resolve("mods");
+      buildDir = buildDir != null ? buildDir.toAbsolutePath().normalize() : proj.resolve("build");
+      namesPath = namesPath != null ? namesPath.toAbsolutePath().normalize() : null;
+      baseRomPath = baseRomPath != null ? baseRomPath.toAbsolutePath().normalize() : null;
+      host = (host == null || host.isBlank()) ? DEFAULT_HOST : host.trim();
+      if (port < 0 || port > 65535) {
+        throw new IllegalArgumentException("Port out of range [0..65535]: " + port);
+      }
+      sylphUrl = normalizeHttpUrl(sylphUrl, "sylphUrl");
+      sylphCompareUrl = normalizeHttpUrl(sylphCompareUrl, "sylphCompareUrl");
+      gameId = (gameId == null || gameId.isBlank()) ? "auto" : gameId.trim().toLowerCase(Locale.ROOT);
+      sylphPassword = (sylphPassword == null || sylphPassword.isEmpty()) ? null : sylphPassword;
+    }
+
+    private static String normalizeHttpUrl(String raw, String field) {
+      if (raw == null) {
+        return null;
+      }
+      String s = raw.trim();
+      if (s.isEmpty() || "none".equalsIgnoreCase(s) || "off".equalsIgnoreCase(s)) {
+        return null;
+      }
+      String lower = s.toLowerCase(Locale.ROOT);
+      if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+        throw new IllegalArgumentException(field + " must start with http:// or https://: " + s);
+      }
+      while (s.endsWith("/")) {
+        s = s.substring(0, s.length() - 1);
+      }
+      return s;
+    }
+
+    public static Config forProject(Path projectDir) {
+      return new Config(
+          projectDir, null, null, null, null, null, null, null, DEFAULT_HOST, DEFAULT_PORT, null);
+    }
+
+    public Config withPort(int newPort) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, newPort, sylphUrl, gameId, sylphCompareUrl, sylphPassword);
+    }
+
+    public Config withSylphUrl(String newSylphUrl) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, port, newSylphUrl, gameId, sylphCompareUrl, sylphPassword);
+    }
+
+    public Config withSylphCompareUrl(String newCompareUrl) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, newCompareUrl, sylphPassword);
+    }
+
+    public Config withSylphPassword(String newPassword) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, newPassword);
+    }
+
+    public Config withGameId(String newGameId) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, port, sylphUrl, newGameId, sylphCompareUrl, sylphPassword);
+    }
+
+    public Config withNamesPath(Path newNamesPath) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          newNamesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword);
+    }
+
+    public Config withBaseRomPath(Path newBaseRomPath) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, newBaseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword);
+    }
+
+    public Config withKintsugiDir(Path newKintsugiDir) {
+      return new Config(
+          projectDir, newKintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword);
+    }
+  }
+
+  public SozoStudioServer(Config config) throws IOException {
+    this.config = Objects.requireNonNull(config, "config");
+    this.host = new CoreStudioHost(config);
+    this.api = new StudioApiHandlers(host);
+    InetSocketAddress bindAddr =
+        isWildcardHost(config.host())
+            ? new InetSocketAddress(config.port())
+            : new InetSocketAddress(config.host(), config.port());
+    this.server = HttpServer.create(bindAddr, 0);
+    AtomicInteger tid = new AtomicInteger(1);
+    this.executor =
+        Executors.newCachedThreadPool(
+            r -> {
+              Thread t = new Thread(r, "sozostudio-http-" + tid.getAndIncrement());
+              t.setDaemon(true);
+              return t;
+            });
+    this.server.setExecutor(executor);
+    this.server.createContext("/", this::handleRoot);
+  }
+
+  private static boolean isWildcardHost(String host) {
+    return host == null || host.isBlank() || "*".equals(host) || "0.0.0.0".equals(host) || "::".equals(host);
+  }
+
+  public void start() {
+    if (!started && !stopped) {
+      started = true;
+      server.start();
+    }
+  }
+
+  public void stop() {
+    if (!stopped) {
+      stopped = true;
+      server.stop(0);
+      executor.shutdownNow();
+    }
+  }
+
+  @Override
+  public void close() {
+    stop();
+  }
+
+  public int port() {
+    return server.getAddress().getPort();
+  }
+
+  public String baseUrl() {
+    String displayHost = isWildcardHost(config.host()) ? "127.0.0.1" : config.host();
+    return "http://" + displayHost + ":" + port();
+  }
+
+  public Config config() {
+    return config;
+  }
+
+  public CoreStudioHost host() {
+    return host;
+  }
+
+  private void handleRoot(HttpExchange exchange) throws IOException {
+    try {
+      String rawPath = exchange.getRequestURI().getRawPath();
+      if (rawPath != null && (rawPath.equals("/api") || rawPath.startsWith("/api/"))) {
+        api.handle(exchange);
+        return;
+      }
+      if (rawPath != null && (rawPath.equals("/embed/sylph-a") || rawPath.startsWith("/embed/sylph-a/"))) {
+        api.handleSylphEmbed(exchange, false);
+        return;
+      }
+      if (rawPath != null && (rawPath.equals("/embed/sylph-b") || rawPath.startsWith("/embed/sylph-b/"))) {
+        api.handleSylphEmbed(exchange, true);
+        return;
+      }
+      if (rawPath != null && rawPath.startsWith("/plugin/")) {
+        handlePluginResource(exchange, rawPath.substring("/plugin/".length()));
+        return;
+      }
+      handleStatic(exchange, rawPath);
+    } finally {
+      exchange.close();
+    }
+  }
+
+  private void handlePluginResource(HttpExchange exchange, String fileName) throws IOException {
+    if (!StudioHttpUtil.isSafeSegment(fileName)) {
+      StudioHttpUtil.sendError(exchange, 404, "Not found: /plugin/" + fileName);
+      return;
+    }
+    Optional<byte[]> bytes = host.studioPlugin().loadWebResource(fileName);
+    if (bytes.isEmpty()) {
+      StudioHttpUtil.sendError(exchange, 404, "Plugin resource not found: " + fileName);
+      return;
+    }
+    StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(fileName), bytes.get());
+  }
+
+  private void handleStatic(HttpExchange exchange, String rawPath) throws IOException {
+    String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+    if (!"GET".equals(method) && !"HEAD".equals(method)) {
+      exchange.getResponseHeaders().set("Allow", "GET, HEAD");
+      StudioHttpUtil.sendError(exchange, 405, "Method not allowed: " + method);
+      return;
+    }
+    if ("/favicon.ico".equals(rawPath)) {
+      exchange.sendResponseHeaders(204, -1);
+      return;
+    }
+    String fileName = STATIC_FILES.get(rawPath);
+    if (fileName == null) {
+      StudioHttpUtil.sendError(exchange, 404, "Not found: " + rawPath);
+      return;
+    }
+    Optional<byte[]> pluginOverride = host.studioPlugin().loadWebResource(fileName);
+    if (pluginOverride.isPresent()) {
+      StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(fileName), pluginOverride.get());
+      return;
+    }
+    String resourcePath = WEB_RESOURCE_PREFIX + fileName;
+    byte[] bytes;
+    try (InputStream is = SozoStudioServer.class.getResourceAsStream(resourcePath)) {
+      if (is == null) {
+        StudioHttpUtil.sendError(exchange, 500, "Missing bundled UI resource: " + resourcePath);
+        return;
+      }
+      bytes = is.readAllBytes();
+    }
+    StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(fileName), bytes);
+  }
+
+  private static String contentTypeFor(String fileName) {
+    if (fileName.endsWith(".html")) return "text/html; charset=utf-8";
+    if (fileName.endsWith(".css")) return "text/css; charset=utf-8";
+    if (fileName.endsWith(".js")) return "application/javascript; charset=utf-8";
+    if (fileName.endsWith(".png")) return "image/png";
+    if (fileName.endsWith(".json")) return "application/json; charset=utf-8";
+    return "application/octet-stream";
+  }
+}
