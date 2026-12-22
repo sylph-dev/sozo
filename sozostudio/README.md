@@ -9,7 +9,7 @@ Pure game-agnostic SNES authoring IDE, Studio SDK, and embedded HTTP host (`sozo
 - **`/` & `/index.html`** — Modular desktop **Sozo IDE** (`web/ide/index.html`) importing `/ide/{shell,editor,play,assist}.{js,css}` as standard browser ES modules with shared CSS variables (`--bg`, `--panel`, `--text`, `--muted`, `--accent`, `--line`).
 - **`/classic/`** — Preserves the classic Studio UI (including game-specific `loadWebResource(...)` overrides) with automatic `/classic/style.css` and `/classic/app.js` path rewriting, also accessible embedded inside the IDE.
 - **`/api/ide/resources`, `/api/ide/resource`, `/api/ide/map`** — Integration Contract v1 endpoints: delegates to the active `StudioSession.handleApi(...)` first, with `CoreIdeResourceProvider` fallback in generic mode (discovers real workspace files, restricts writes to `mods/` overlays, enforces SHA-256 `revision` checks with `409 Conflict` on stale saves).
-- **`/api/palettes/*`** — Generic 15-bit BGR555 Palette & Lighting Lab with live 0 ms CGRAM poke via `sylph_mem`.
+- **`/api/palettes/*`** — Generic 15-bit BGR555 Palette & Lighting Lab with live 0 ms CGRAM poke via `sylph_mem`. Resource index entries of kind `palette` can set a top-level string `paletteId` matching a palette list ID independently of `label`. Without it the shell uses the legacy label lookup. An unknown explicit ID does not open another palette.
 - **`/api/sylph/*`, `/api/sylph-b/*`, `/embed/sylph-a/*`, `/embed/sylph-b/*`** — Hardened Sylph Web reverse proxy with automatic `X-Sylph-Password` header injection, unbuffered streaming for `/events` and `/api/play/stream`, and strict server-side argument allowlisting:
   - `sylph_state`: allows only named `save`/`list`/`load`/`delete`/`info` slots (`isSafeSegment`, no arbitrary filesystem import/export paths).
   - `sylph_sim`: enforces non-committing replay via `SAFE_SYLPH_SIM_ARGS` allowlist (`commit` must be omitted or `"none"`; rejects `auto_commit`, `commit_handle`, `commit_best`, `commit_index`, etc. with `403`).
@@ -36,4 +36,5 @@ for f in shell.js editor.js play.js assist.js; do
   node --check "src/main/resources/sozo/sozostudio/web/ide/$f"
 done
 node src/test/js/ide_modules.test.mjs
+node src/test/js/ide_shell.test.mjs
 ```

@@ -21,7 +21,8 @@ const state = {
   openTabs: [], // [{ id, dirty }]
   activeId: null,
   activeDetail: null,
-  activeCleanup: null,
+  activeMount: null,
+  workspaceEpoch: 0,
   playCleanup: null,
 
   // Navigation history
@@ -36,12 +37,7 @@ const state = {
   qoMatches: [],
   qoIdx: 0,
 
-  // Generic Palette Lab & A/B Compare state
-  palettes: [],
-  curPal: null,
-  palRows: null,
-  palSelRow: 0,
-  palSelCol: 1,
+  // A/B Compare state
   cmpMode: "wipe",
   cmpWipePct: 50,
   cmpFlipB: false,
@@ -118,7 +114,13 @@ function confirmDiscardIfDirty(id) {
 
 // ==================== WORKSPACE VIEWS ====================
 
-async function switchWorkspaceView(view) {
+function switchWorkspaceView(view) {
+  const epoch = ++state.workspaceEpoch;
+  const current = () => state.workspaceEpoch === epoch;
+  // Keep completed editors (and unsaved edits) alive across workspace switches.
+  if (view !== "workbench" && state.activeMount?.pending) {
+    resetResourceMount();
+  }
   state.wsView = view;
   document.querySelectorAll(".ide-view-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.wsView === view);
@@ -128,9 +130,9 @@ async function switchWorkspaceView(view) {
   });
 
   if (view === "play") {
-    await mountWorkspacePlay();
+    return mountWorkspacePlay(current);
   } else if (view === "palettes") {
-    await mountGenericPaletteLab($("ws-palettes-mount"));
+    return mountGenericPaletteLab($("ws-palettes-mount"), null, current);
   } else if (view === "compare") {
     mountGenericAbCompare($("ws-compare-mount"));
   } else if (view === "classic" && !state.classicLoaded) {
@@ -139,18 +141,20 @@ async function switchWorkspaceView(view) {
   }
 }
 
-async function mountWorkspacePlay() {
+async function mountWorkspacePlay(current) {
   if (state.playCleanup) {
     try { state.playCleanup(); } catch {}
     state.playCleanup = null;
   }
   const container = $("ws-play-mount");
   container.innerHTML = "";
-  const ctx = makeComponentCtx(null, null, null);
+  const ctx = makeComponentCtx(null, null, null, current);
   try {
     const cleanup = await mountPlay(container, ctx);
-    if (typeof cleanup === "function") state.playCleanup = cleanup;
+    if (!current()) cleanup?.();
+    else state.playCleanup = cleanup;
   } catch (err) {
+    if (!current()) return;
     container.innerHTML = `<div class="ide-empty"><h2>Play &amp; Tests Unavailable</h2><p>${esc(err.message)}</p></div>`;
   }
 }
@@ -172,8 +176,9 @@ async function loadStatus() {
   $("sb-project").textContent = `Project: ${projName}`;
 }
 
-async function loadResourceIndex() {
+async function loadResourceIndex(current = () => true) {
   const data = await apiGet("/api/ide/resources");
+  if (!current()) return;
   state.resources = Array.isArray(data.resources) ? data.resources : [];
   state.byId.clear();
   state.backlinks.clear();
@@ -291,31 +296,52 @@ function renderExplorerTree() {
 
 // ==================== OPENING RESOURCES, TABS & HISTORY ====================
 
-function makeComponentCtx(resource, detail, line) {
+function resetResourceMount() {
+  const previous = state.activeMount;
+  state.activeMount = null;
+  state.activeDetail = null;
+  try { previous?.cleanup?.(); } catch {}
+  // Each async component owns a separate DOM node, never the next editor's.
+  const container = $("ide-mount");
+  const mount = container.cloneNode(false);
+  container.replaceWith(mount);
+  return mount;
+}
+
+function makeComponentCtx(resource, detail, line, current) {
   return {
     resource,
     detail,
     line: line ?? null,
-    open: (id, targetLine = null) => openResource(id, targetLine),
-    notify,
+    open: (id, targetLine = null) => current() && openResource(id, targetLine),
+    notify: (...args) => current() && notify(...args),
     refresh: async () => {
-      await loadResourceIndex();
-      if (state.activeId) {
-        await openResource(state.activeId, null, { skipHistory: true, forceReload: true });
+      if (!current()) return;
+      const epoch = state.workspaceEpoch;
+      const valid = () => current() && epoch === state.workspaceEpoch;
+      try {
+        await loadResourceIndex(valid);
+        if (valid() && resource) await openResource(resource.id, null, { skipHistory: true });
+      } catch (err) {
+        if (valid()) notify(err.message, "danger");
       }
     },
     get: apiGet,
     post: apiPost,
-    markDirty: (dirty) => setActiveDirty(dirty),
+    markDirty: (dirty) => { if (current()) setActiveDirty(dirty); },
   };
 }
 
 async function openResource(id, line = null, opts = {}) {
   if (!id) return;
-  if (state.activeId && state.activeId !== id && !opts.skipDirtyCheck) {
-    if (!confirmDiscardIfDirty(state.activeId)) return;
-  }
-  await switchWorkspaceView("workbench");
+  if (state.activeId && !opts.skipDirtyCheck && !confirmDiscardIfDirty(state.activeId)) return;
+  if (isTabDirty(state.activeId)) setActiveDirty(false);
+  // Claim the workbench synchronously, including for reloads of the same id.
+  const mount = resetResourceMount();
+  const owner = { pending: true, cleanup: null };
+  state.activeMount = owner;
+  const current = () => state.activeMount === owner;
+  switchWorkspaceView("workbench");
 
   if (!state.openTabs.some((t) => t.id === id)) {
     state.openTabs.push({ id, dirty: false });
@@ -343,27 +369,24 @@ async function openResource(id, line = null, opts = {}) {
   $("btn-res-help").classList.toggle("hidden", !resource.help);
   $("sb-resource").textContent = line ? `${id}:${line}` : id;
 
-  // Cleanup previous component cleanly before mounting next
-  if (state.activeCleanup) {
-    try { state.activeCleanup(); } catch {}
-    state.activeCleanup = null;
-  }
-
-  const mount = $("ide-mount");
+  renderInspector();
   mount.innerHTML = `<div class="ide-empty"><p>Loading ${esc(resource.label || id)}…</p></div>`;
 
   let detail;
   try {
     detail = await apiGet(`/api/ide/resource?id=${encodeURIComponent(id)}`);
   } catch (err) {
+    if (!current()) return;
+    owner.pending = false;
     mount.innerHTML = `<div class="ide-empty"><h2>Unable to load resource</h2><p>${esc(err.message)}</p></div>`;
     notify(err.message, "danger");
     return;
   }
+  if (!current()) return;
   state.activeDetail = detail;
   renderInspector();
 
-  const ctx = makeComponentCtx(resource, detail, line);
+  const ctx = makeComponentCtx(resource, detail, line, current);
   mount.innerHTML = "";
 
   try {
@@ -371,7 +394,7 @@ async function openResource(id, line = null, opts = {}) {
     let cleanup = null;
 
     if (kind === "palette") {
-      await mountGenericPaletteLab(mount, resource.label || id.split(":").pop());
+      await mountGenericPaletteLab(mount, resource, current);
     } else if (kind === "save" || kind === "test") {
       cleanup = await mountPlay(mount, ctx);
     } else if ((kind === "map" || kind === "room") && (detail.grid || detail.editable)) {
@@ -390,10 +413,13 @@ async function openResource(id, line = null, opts = {}) {
       renderFallbackView(mount, resource, detail);
     }
     if (typeof cleanup === "function") {
-      state.activeCleanup = cleanup;
+      if (current()) owner.cleanup = cleanup;
+      else cleanup();
     }
   } catch (err) {
-    renderFallbackView(mount, resource, detail, err.message);
+    if (current()) renderFallbackView(mount, resource, detail, err.message);
+  } finally {
+    owner.pending = false;
   }
 }
 
@@ -428,19 +454,17 @@ function closeTab(id) {
   if (idx < 0) return;
   state.openTabs.splice(idx, 1);
   if (state.activeId === id) {
-    if (state.activeCleanup) {
-      try { state.activeCleanup(); } catch {}
-      state.activeCleanup = null;
-    }
     const next = state.openTabs[Math.min(idx, state.openTabs.length - 1)];
     if (next) {
       openResource(next.id, null, { skipDirtyCheck: true });
     } else {
       state.activeId = null;
-      state.activeDetail = null;
+      const mount = resetResourceMount();
+      $("sb-resource").textContent = "";
       $("ide-res-bar").classList.add("hidden");
-      $("ide-mount").innerHTML = `<div class="ide-empty"><h2>No open resources</h2><p>Select an item from the Explorer or press <kbd>Ctrl+K</kbd>.</p></div>`;
+      mount.innerHTML = `<div class="ide-empty"><h2>No open resources</h2><p>Select an item from the Explorer or press <kbd>Ctrl+K</kbd>.</p></div>`;
       renderTabs();
+      renderExplorerTree();
       renderInspector();
     }
   } else {
@@ -472,7 +496,7 @@ function navigateHistory(delta) {
   const nextIdx = state.historyIdx + delta;
   if (nextIdx < 0 || nextIdx >= state.history.length) return;
   const target = state.history[nextIdx];
-  if (state.activeId && state.activeId !== target.id && !confirmDiscardIfDirty(state.activeId)) return;
+  if (state.activeId && !confirmDiscardIfDirty(state.activeId)) return;
   state.historyIdx = nextIdx;
   updateHistoryButtons();
   openResource(target.id, target.line, { skipHistory: true, skipDirtyCheck: true });
@@ -549,21 +573,30 @@ function hexToBgr555(h) {
   return (b5 << 10) | (g5 << 5) | r5;
 }
 
-async function mountGenericPaletteLab(container, preferredId = null) {
+async function mountGenericPaletteLab(container, resource, current) {
+  container.replaceChildren();
   let list = [];
   try {
     const res = await apiGet("/api/palettes");
     list = res.palettes || [];
   } catch (err) {
+    if (!current()) return;
     container.innerHTML = `<div class="ide-empty"><h2>Palette Lab</h2><p>${esc(err.message)}</p></div>`;
     return;
   }
-  state.palettes = list;
+  if (!current()) return;
   if (list.length === 0) {
     container.innerHTML = `<div class="ide-empty"><h2>No BGR555 Palettes Found</h2><p>No <code>ir/kintsugi/palettes/pal_*.json</code> files detected in this workspace.</p></div>`;
     return;
   }
-  const initialId = (preferredId && list.some((p) => p.id === preferredId)) ? preferredId : list[0].id;
+  const explicitId = typeof resource?.paletteId === "string" ? resource.paletteId : null;
+  const preferredId = explicitId ?? (resource?.label || resource?.id.split(":").pop());
+  const match = list.find((p) => p.id === preferredId);
+  if (!match && explicitId !== null) {
+    container.innerHTML = `<div class="ide-empty"><h2>Palette not found</h2><p>${esc(explicitId)}</p></div>`;
+    return;
+  }
+  const initialId = (match || list[0]).id;
   container.innerHTML = `
     <div class="ide-toolbar">
       <select id="ide-pal-sel" class="ide-select">${list.map((p) => `<option value="${esc(p.id)}"${p.id === initialId ? " selected" : ""}>${esc((p.featured ? "★ " : "") + p.label)} (${esc(p.id)})</option>`).join("")}</select>
@@ -575,26 +608,45 @@ async function mountGenericPaletteLab(container, preferredId = null) {
     </div>
     <div id="ide-pal-grid" class="ide-pal-grid"></div>`;
 
+  // The workspace and resource tab can both host a lab. Never share edit state.
+  let curPal = null, palRows, palSelRow, palSelCol;
+  let selection = 0;
+  const grid = container.querySelector("#ide-pal-grid");
+  const setEnabled = (enabled) => {
+    for (const control of ["picker", "cg", "poke", "save", "reload"]) {
+      container.querySelector(`#ide-pal-${control}`).disabled = !enabled;
+    }
+  };
   const loadPal = async (pid) => {
-    const d = await apiGet(`/api/palettes/${encodeURIComponent(pid)}`);
-    state.curPal = d;
-    state.palRows = d.rows.map((r) => r.map((c) => parseInt(String(c).replace(/^0x/i, ""), 16) & 0x7fff));
-    state.palSelRow = 0;
-    state.palSelCol = 1;
-    container.querySelector("#ide-pal-cg").value = String(d.default_cgram_start ?? 16);
-    drawPal();
+    const request = ++selection;
+    curPal = null;
+    setEnabled(false);
+    grid.textContent = "Loading…";
+    try {
+      const d = await apiGet(`/api/palettes/${encodeURIComponent(pid)}`);
+      if (!current() || request !== selection) return;
+      if (d.id !== pid) throw new Error("Unexpected palette id");
+      palRows = d.rows.map((r) => r.map((c) => parseInt(String(c).replace(/^0x/i, ""), 16) & 0x7fff));
+      palSelRow = 0;
+      palSelCol = palRows[0].length > 1 ? 1 : 0;
+      container.querySelector("#ide-pal-cg").value = String(d.default_cgram_start ?? 16);
+      drawPal();
+      curPal = d;
+      setEnabled(true);
+    } catch (err) {
+      if (current() && request === selection) grid.textContent = err.message;
+    }
   };
 
   const drawPal = () => {
     const cg = Number(container.querySelector("#ide-pal-cg").value) || 0;
-    const grid = container.querySelector("#ide-pal-grid");
-    grid.innerHTML = state.palRows
+    grid.innerHTML = palRows
       .map((row, ri) => `<div class="ide-pal-row">
         <span class="ide-mono ide-muted" style="min-width:92px">R${ri} CG ${cg + ri * 16}</span>
-        <div class="ide-pal-swatches">${row.map((v, ci) => `<div class="ide-pal-swatch${ri === state.palSelRow && ci === state.palSelCol ? " active" : ""}" data-r="${ri}" data-c="${ci}" style="background:${bgr555ToHex(v)}" title="0x${v.toString(16).padStart(4, "0")}"></div>`).join("")}</div>
+        <div class="ide-pal-swatches">${row.map((v, ci) => `<div class="ide-pal-swatch${ri === palSelRow && ci === palSelCol ? " active" : ""}" data-r="${ri}" data-c="${ci}" style="background:${bgr555ToHex(v)}" title="0x${v.toString(16).padStart(4, "0")}"></div>`).join("")}</div>
       </div>`)
       .join("");
-    const curVal = state.palRows[state.palSelRow]?.[state.palSelCol] ?? 0;
+    const curVal = palRows[palSelRow]?.[palSelCol] ?? 0;
     container.querySelector("#ide-pal-picker").value = bgr555ToHex(curVal);
   };
 
@@ -602,37 +654,44 @@ async function mountGenericPaletteLab(container, preferredId = null) {
   container.querySelector("#ide-pal-grid").addEventListener("click", (e) => {
     const sw = e.target.closest(".ide-pal-swatch");
     if (!sw) return;
-    state.palSelRow = Number(sw.dataset.r);
-    state.palSelCol = Number(sw.dataset.c);
+    palSelRow = Number(sw.dataset.r);
+    palSelCol = Number(sw.dataset.c);
     drawPal();
   });
   container.querySelector("#ide-pal-picker").addEventListener("input", (e) => {
-    state.palRows[state.palSelRow][state.palSelCol] = hexToBgr555(e.target.value);
+    palRows[palSelRow][palSelCol] = hexToBgr555(e.target.value);
     drawPal();
   });
-  container.querySelector("#ide-pal-poke").addEventListener("click", async () => {
-    try {
-      const res = await apiPost(`/api/palettes/${encodeURIComponent(state.curPal.id)}/poke`, {
-        cgram_start: Number(container.querySelector("#ide-pal-cg").value) || 0,
-        rows: state.palRows.map((r) => r.map((v) => "0x" + v.toString(16).padStart(4, "0"))),
-      });
-      notify(`Poked ${res.color_count} colors into CGRAM ${res.cgram_start}`, "ok");
-    } catch (err) { notify(err.message, "danger"); }
+  const onAction = (name, action) => {
+    container.querySelector(`#ide-pal-${name}`).addEventListener("click", async () => {
+      if (!curPal || !current()) return;
+      const request = selection;
+      try {
+        const message = await action(curPal);
+        if (current() && request === selection) notify(message, "ok");
+      } catch (err) {
+        if (current() && request === selection) notify(err.message, "danger");
+      }
+    });
+  };
+  const rows = () => palRows.map((r) => r.map((v) => "0x" + v.toString(16).padStart(4, "0")));
+  onAction("poke", async (palette) => {
+    const res = await apiPost(`/api/palettes/${encodeURIComponent(palette.id)}/poke`, {
+      cgram_start: Number(container.querySelector("#ide-pal-cg").value) || 0,
+      rows: rows(),
+    });
+    return `Poked ${res.color_count} colors into CGRAM ${res.cgram_start}`;
   });
-  container.querySelector("#ide-pal-save").addEventListener("click", async () => {
-    try {
-      await apiPost(`/api/palettes/${encodeURIComponent(state.curPal.id)}`, {
-        sync_extra: Boolean(state.curPal.sync_extra),
-        rows: state.palRows.map((r) => r.map((v) => "0x" + v.toString(16).padStart(4, "0"))),
-      });
-      notify(`Saved ${state.curPal.id}.json`, "ok");
-    } catch (err) { notify(err.message, "danger"); }
+  onAction("save", async (palette) => {
+    await apiPost(`/api/palettes/${encodeURIComponent(palette.id)}`, {
+      sync_extra: Boolean(palette.sync_extra),
+      rows: rows(),
+    });
+    return `Saved ${palette.id}.json`;
   });
-  container.querySelector("#ide-pal-reload").addEventListener("click", async () => {
-    try {
-      const r = await apiPost("/api/pack-and-reload", {});
-      notify(`Packed ${r.size_bytes} B (${r.checksum_hex})`, "ok");
-    } catch (err) { notify(err.message, "danger"); }
+  onAction("reload", async () => {
+    const r = await apiPost("/api/pack-and-reload", {});
+    return `Packed ${r.size_bytes} B (${r.checksum_hex})`;
   });
 
   await loadPal(initialId);
@@ -733,7 +792,15 @@ function showHelpPopover(title, body) {
 
 function bindEvents() {
   document.querySelectorAll(".ide-view-btn").forEach((b) =>
-    b.addEventListener("click", () => switchWorkspaceView(b.dataset.wsView))
+    b.addEventListener("click", () => {
+      const view = b.dataset.wsView;
+      if (view === "workbench" && state.activeId && !state.activeMount) {
+        // A pending load was cancelled when leaving the workbench.
+        openResource(state.activeId, state.history[state.historyIdx]?.line, { skipHistory: true });
+      } else {
+        switchWorkspaceView(view);
+      }
+    })
   );
   $("btn-hist-back").addEventListener("click", () => navigateHistory(-1));
   $("btn-hist-fwd").addEventListener("click", () => navigateHistory(1));
@@ -895,7 +962,7 @@ async function boot() {
   try {
     await loadStatus();
     await loadResourceIndex();
-    if (state.resources.length > 0 && !state.activeId) {
+    if (state.resources.length > 0 && !state.activeId && state.workspaceEpoch === 0) {
       await openResource(state.resources[0].id, null, { skipDirtyCheck: true });
     }
   } catch (err) {
