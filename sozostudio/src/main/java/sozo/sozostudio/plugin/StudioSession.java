@@ -31,6 +31,11 @@ public interface StudioSession {
   /** Appends game-specific status fields (counts, budget summary, etc.) to {@code GET /api/status}. */
   default void enrichStatus(JsonObject.Builder statusBuilder) throws IOException {}
 
+  /** Whether this studio session supports workspace ROM packing via {@link #packRom}. */
+  default boolean supportsPackRom() {
+    return false;
+  }
+
   /**
    * Packs the workspace ROM for Core's {@code POST /api/pack-and-reload}.
    *

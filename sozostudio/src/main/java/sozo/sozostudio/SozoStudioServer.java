@@ -29,10 +29,23 @@ public final class SozoStudioServer implements AutoCloseable {
   public static final String DEFAULT_SYLPH_URL = "http://127.0.0.1:9999";
 
   private static final String WEB_RESOURCE_PREFIX = "/sozo/sozostudio/web/";
-  private static final Map<String, String> STATIC_FILES =
+  private static final String IDE_RESOURCE_PREFIX = "/sozo/sozostudio/web/ide/";
+  private static final Map<String, String> IDE_ASSETS =
       Map.of(
-          "/", "index.html",
-          "/index.html", "index.html",
+          "/ide/shell.js", "shell.js",
+          "/ide/shell.css", "shell.css",
+          "/ide/editor.js", "editor.js",
+          "/ide/editor.css", "editor.css",
+          "/ide/play.js", "play.js",
+          "/ide/play.css", "play.css",
+          "/ide/assist.js", "assist.js",
+          "/ide/assist.css", "assist.css");
+  private static final Map<String, String> CLASSIC_FILES =
+      Map.of(
+          "/classic/", "index.html",
+          "/classic/index.html", "index.html",
+          "/classic/style.css", "style.css",
+          "/classic/app.js", "app.js",
           "/style.css", "style.css",
           "/app.js", "app.js");
 
@@ -187,8 +200,12 @@ public final class SozoStudioServer implements AutoCloseable {
   }
 
   public SozoStudioServer(Config config) throws IOException {
+    this(config, null);
+  }
+
+  public SozoStudioServer(Config config, SozoStudioPlugin pluginOverride) throws IOException {
     this.config = Objects.requireNonNull(config, "config");
-    this.host = new CoreStudioHost(config);
+    this.host = new CoreStudioHost(config, pluginOverride);
     this.api = new StudioApiHandlers(host);
     InetSocketAddress bindAddr =
         isWildcardHost(config.host())
@@ -263,8 +280,17 @@ public final class SozoStudioServer implements AutoCloseable {
         api.handleSylphEmbed(exchange, true);
         return;
       }
+      if (rawPath != null && rawPath.startsWith("/classic/plugin/")) {
+        handlePluginResource(exchange, rawPath.substring("/classic/plugin/".length()));
+        return;
+      }
       if (rawPath != null && rawPath.startsWith("/plugin/")) {
         handlePluginResource(exchange, rawPath.substring("/plugin/".length()));
+        return;
+      }
+      if ("/classic".equals(rawPath)) {
+        exchange.getResponseHeaders().set("Location", "/classic/");
+        exchange.sendResponseHeaders(302, -1);
         return;
       }
       handleStatic(exchange, rawPath);
@@ -297,17 +323,50 @@ public final class SozoStudioServer implements AutoCloseable {
       exchange.sendResponseHeaders(204, -1);
       return;
     }
-    String fileName = STATIC_FILES.get(rawPath);
-    if (fileName == null) {
-      StudioHttpUtil.sendError(exchange, 404, "Not found: " + rawPath);
+
+    // 1. Primary IDE shell at / and /index.html
+    if ("/".equals(rawPath) || "/index.html".equals(rawPath)) {
+      serveBundledResource(exchange, IDE_RESOURCE_PREFIX + "index.html", "index.html");
       return;
     }
-    Optional<byte[]> pluginOverride = host.studioPlugin().loadWebResource(fileName);
-    if (pluginOverride.isPresent()) {
-      StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(fileName), pluginOverride.get());
+
+    // 2. Modular IDE ES modules & scoped stylesheets at /ide/{shell,editor,play,assist}.{js,css}
+    String ideAsset = IDE_ASSETS.get(rawPath);
+    if (ideAsset != null) {
+      serveBundledResource(exchange, IDE_RESOURCE_PREFIX + ideAsset, ideAsset);
       return;
     }
-    String resourcePath = WEB_RESOURCE_PREFIX + fileName;
+
+    // 3. Classic studio UI preserved at /classic/ (including game-specific web overrides)
+    String classicFile = CLASSIC_FILES.get(rawPath);
+    if (classicFile != null) {
+      byte[] bytes;
+      Optional<byte[]> pluginOverride = host.studioPlugin().loadWebResource(classicFile);
+      if (pluginOverride.isPresent()) {
+        bytes = pluginOverride.get();
+      } else {
+        String resourcePath = WEB_RESOURCE_PREFIX + classicFile;
+        try (InputStream is = SozoStudioServer.class.getResourceAsStream(resourcePath)) {
+          if (is == null) {
+            StudioHttpUtil.sendError(exchange, 500, "Missing bundled UI resource: " + resourcePath);
+            return;
+          }
+          bytes = is.readAllBytes();
+        }
+      }
+      if ("index.html".equals(classicFile) && rawPath.startsWith("/classic")) {
+        bytes = rewriteClassicHtmlPaths(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      }
+      StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(classicFile), bytes);
+      return;
+    }
+
+    StudioHttpUtil.sendError(exchange, 404, "Not found: " + rawPath);
+  }
+
+  private void serveBundledResource(HttpExchange exchange, String resourcePath, String fileName)
+      throws IOException {
     byte[] bytes;
     try (InputStream is = SozoStudioServer.class.getResourceAsStream(resourcePath)) {
       if (is == null) {
@@ -317,6 +376,15 @@ public final class SozoStudioServer implements AutoCloseable {
       bytes = is.readAllBytes();
     }
     StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(fileName), bytes);
+  }
+
+  static String rewriteClassicHtmlPaths(String html) {
+    return html.replace("href=\"/style.css\"", "href=\"/classic/style.css\"")
+        .replace("href='/style.css'", "href='/classic/style.css'")
+        .replace("src=\"/app.js\"", "src=\"/classic/app.js\"")
+        .replace("src='/app.js'", "src='/classic/app.js'")
+        .replace("href=\"style.css\"", "href=\"/classic/style.css\"")
+        .replace("src=\"app.js\"", "src=\"/classic/app.js\"");
   }
 
   private static String contentTypeFor(String fileName) {

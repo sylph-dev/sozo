@@ -1,0 +1,906 @@
+// Sozo IDE Shell — keyboard-first workbench, folder explorer, bidirectional refs,
+// tabs with dirty guards, navigation history, help popovers, generic Palette Lab & A/B Compare.
+
+import { mountEditor } from "./editor.js";
+import { mountPlay } from "./play.js";
+import { mountAssist } from "./assist.js";
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  status: null,
+  resources: [],
+  byId: new Map(),
+  backlinks: new Map(), // targetId -> [{ fromId, fromLabel, line }]
+  collapsedFolders: new Set(),
+  selectedKind: "all",
+  treeRows: [],
+  focusedTreeIdx: -1,
+
+  // Tabs & active mount
+  openTabs: [], // [{ id, dirty }]
+  activeId: null,
+  activeDetail: null,
+  activeCleanup: null,
+  playCleanup: null,
+
+  // Navigation history
+  history: [], // [{ id, line }]
+  historyIdx: -1,
+
+  // Workspace view: workbench | play | palettes | compare | classic
+  wsView: "workbench",
+  classicLoaded: false,
+
+  // Quick Open
+  qoMatches: [],
+  qoIdx: 0,
+
+  // Generic Palette Lab & A/B Compare state
+  palettes: [],
+  curPal: null,
+  palRows: null,
+  palSelRow: 0,
+  palSelCol: 1,
+  cmpMode: "wipe",
+  cmpWipePct: 50,
+  cmpFlipB: false,
+  cmpMounted: false,
+};
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function notify(message, kind = "ok") {
+  $("sb-message").textContent = message;
+  const el = document.createElement("div");
+  el.className = `ide-toast ${kind}`;
+  el.textContent = message;
+  $("ide-toasts").appendChild(el);
+  setTimeout(() => el.remove(), 3400);
+}
+
+async function apiGet(url) {
+  const res = await fetch(url, { cache: "no-store" });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = { error: text }; }
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+async function apiPost(url, body = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = { error: text }; }
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.payload = data;
+    throw err;
+  }
+  return data;
+}
+
+function isTabDirty(id) {
+  const t = state.openTabs.find((x) => x.id === id);
+  return Boolean(t && t.dirty);
+}
+
+function anyTabDirty() {
+  return state.openTabs.some((t) => t.dirty);
+}
+
+function setActiveDirty(dirty) {
+  if (!state.activeId) return;
+  const t = state.openTabs.find((x) => x.id === state.activeId);
+  if (t) t.dirty = Boolean(dirty);
+  $("res-dirty").classList.toggle("hidden", !dirty);
+  renderTabs();
+}
+
+function confirmDiscardIfDirty(id) {
+  if (!isTabDirty(id)) return true;
+  const res = state.byId.get(id);
+  const name = res ? res.label : id;
+  return window.confirm(`"${name}" has unsaved changes. Discard changes and continue?`);
+}
+
+// ==================== WORKSPACE VIEWS ====================
+
+async function switchWorkspaceView(view) {
+  state.wsView = view;
+  document.querySelectorAll(".ide-view-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.wsView === view);
+  });
+  document.querySelectorAll(".ide-ws-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === `ws-${view}`);
+  });
+
+  if (view === "play") {
+    await mountWorkspacePlay();
+  } else if (view === "palettes") {
+    await mountGenericPaletteLab($("ws-palettes-mount"));
+  } else if (view === "compare") {
+    mountGenericAbCompare($("ws-compare-mount"));
+  } else if (view === "classic" && !state.classicLoaded) {
+    state.classicLoaded = true;
+    $("classic-iframe").src = "/classic/";
+  }
+}
+
+async function mountWorkspacePlay() {
+  if (state.playCleanup) {
+    try { state.playCleanup(); } catch {}
+    state.playCleanup = null;
+  }
+  const container = $("ws-play-mount");
+  container.innerHTML = "";
+  const ctx = makeComponentCtx(null, null, null);
+  try {
+    const cleanup = await mountPlay(container, ctx);
+    if (typeof cleanup === "function") state.playCleanup = cleanup;
+  } catch (err) {
+    container.innerHTML = `<div class="ide-empty"><h2>Play &amp; Tests Unavailable</h2><p>${esc(err.message)}</p></div>`;
+  }
+}
+
+// ==================== RESOURCE INDEX & BACKLINKS ====================
+
+async function loadStatus() {
+  const s = await apiGet("/api/status");
+  state.status = s;
+  const sp = s.studio_plugin || {};
+  $("ide-brand-title").textContent = sp.studio_title || "Sozo Studio";
+  $("ide-brand-sub").textContent = sp.subtitle || sp.game_id || "IDE";
+  document.title = `${sp.studio_title || "Sozo Studio"} — IDE`;
+  if (sp.brand_accent) {
+    document.documentElement.style.setProperty("--accent", sp.brand_accent);
+    $("ide-brand-dot").style.background = sp.brand_accent;
+  }
+  const projName = (s.project_dir || "").split(/[\\/]/).filter(Boolean).pop() || s.project_dir || "—";
+  $("sb-project").textContent = `Project: ${projName}`;
+}
+
+async function loadResourceIndex() {
+  const data = await apiGet("/api/ide/resources");
+  state.resources = Array.isArray(data.resources) ? data.resources : [];
+  state.byId.clear();
+  state.backlinks.clear();
+  for (const r of state.resources) {
+    state.byId.set(r.id, r);
+  }
+  for (const r of state.resources) {
+    for (const ref of r.refs || []) {
+      if (!ref || !ref.id) continue;
+      if (!state.backlinks.has(ref.id)) state.backlinks.set(ref.id, []);
+      state.backlinks.get(ref.id).push({
+        fromId: r.id,
+        fromLabel: r.label || r.id,
+        fromKind: r.kind || "",
+        line: ref.line ?? null,
+      });
+    }
+  }
+  $("explorer-count").textContent = String(state.resources.length);
+  renderKindFilterBar();
+  renderExplorerTree();
+  renderInspector();
+}
+
+function renderKindFilterBar() {
+  const kinds = new Set(["all"]);
+  for (const r of state.resources) {
+    if (r.kind) kinds.add(r.kind);
+  }
+  $("explorer-kind-bar").innerHTML = Array.from(kinds)
+    .map((k) => {
+      const cls = state.selectedKind === k ? " active" : "";
+      return `<button class="ide-kind-chip${cls}" data-kind="${esc(k)}">${esc(k)}</button>`;
+    })
+    .join("");
+}
+
+function buildFolderTree(items) {
+  const root = { name: "", path: "", children: new Map(), items: [] };
+  for (const r of items) {
+    const parts = (r.folder || "Root").split("/").filter(Boolean);
+    let node = root;
+    let curPath = "";
+    for (const part of parts) {
+      curPath = curPath ? `${curPath}/${part}` : part;
+      if (!node.children.has(part)) {
+        node.children.set(part, { name: part, path: curPath, children: new Map(), items: [] });
+      }
+      node = node.children.get(part);
+    }
+    node.items.push(r);
+  }
+  return root;
+}
+
+function renderExplorerTree() {
+  const q = ($("explorer-search").value || "").trim().toLowerCase();
+  const filtered = state.resources.filter((r) => {
+    if (state.selectedKind !== "all" && r.kind !== state.selectedKind) return false;
+    if (!q) return true;
+    return (
+      (r.label || "").toLowerCase().includes(q) ||
+      (r.folder || "").toLowerCase().includes(q) ||
+      (r.kind || "").toLowerCase().includes(q) ||
+      (r.id || "").toLowerCase().includes(q)
+    );
+  });
+
+  const tree = buildFolderTree(filtered);
+  const rows = [];
+  const forceExpand = q.length > 0;
+
+  function walk(node, depth) {
+    const folders = Array.from(node.children.values()).sort((a, b) => a.name.localeCompare(b.name));
+    for (const f of folders) {
+      const collapsed = !forceExpand && state.collapsedFolders.has(f.path);
+      rows.push({ type: "folder", path: f.path, name: f.name, depth, collapsed });
+      if (!collapsed) walk(f, depth + 1);
+    }
+    const items = node.items.slice().sort((a, b) => (a.label || "").localeCompare(b.label || ""));
+    for (const r of items) {
+      rows.push({ type: "item", resource: r, depth });
+    }
+  }
+  walk(tree, 0);
+  state.treeRows = rows;
+  if (state.focusedTreeIdx >= rows.length) state.focusedTreeIdx = rows.length - 1;
+
+  if (rows.length === 0) {
+    $("explorer-tree").innerHTML = `<div class="ide-empty"><p>No matching resources.</p></div>`;
+    return;
+  }
+
+  $("explorer-tree").innerHTML = rows
+    .map((row, idx) => {
+      const pad = 8 + row.depth * 14;
+      const focusCls = idx === state.focusedTreeIdx ? " focused" : "";
+      if (row.type === "folder") {
+        return `<div class="ide-tree-row ide-tree-folder${focusCls}" role="treeitem" aria-expanded="${!row.collapsed}"
+          data-tree-idx="${idx}" style="padding-left:${pad}px">
+          <span class="ide-tree-caret">${row.collapsed ? "▸" : "▾"}</span>
+          <span>${esc(row.name)}</span>
+        </div>`;
+      }
+      const r = row.resource;
+      const selCls = r.id === state.activeId ? " selected" : "";
+      return `<div class="ide-tree-row${selCls}${focusCls}" role="treeitem"
+        data-tree-idx="${idx}" data-res-id="${esc(r.id)}" style="padding-left:${pad + 14}px">
+        <span>${esc(r.label || r.id)}</span>
+        <span class="ide-tree-kind">${esc(r.kind || "")}</span>
+      </div>`;
+    })
+    .join("");
+}
+
+// ==================== OPENING RESOURCES, TABS & HISTORY ====================
+
+function makeComponentCtx(resource, detail, line) {
+  return {
+    resource,
+    detail,
+    line: line ?? null,
+    open: (id, targetLine = null) => openResource(id, targetLine),
+    notify,
+    refresh: async () => {
+      await loadResourceIndex();
+      if (state.activeId) {
+        await openResource(state.activeId, null, { skipHistory: true, forceReload: true });
+      }
+    },
+    get: apiGet,
+    post: apiPost,
+    markDirty: (dirty) => setActiveDirty(dirty),
+  };
+}
+
+async function openResource(id, line = null, opts = {}) {
+  if (!id) return;
+  if (state.activeId && state.activeId !== id && !opts.skipDirtyCheck) {
+    if (!confirmDiscardIfDirty(state.activeId)) return;
+  }
+  await switchWorkspaceView("workbench");
+
+  if (!state.openTabs.some((t) => t.id === id)) {
+    state.openTabs.push({ id, dirty: false });
+  }
+  if (!opts.skipHistory) {
+    const cur = state.history[state.historyIdx];
+    if (!cur || cur.id !== id || cur.line !== line) {
+      state.history = state.history.slice(0, state.historyIdx + 1);
+      state.history.push({ id, line });
+      state.historyIdx = state.history.length - 1;
+    }
+  }
+  updateHistoryButtons();
+
+  state.activeId = id;
+  renderTabs();
+  renderExplorerTree();
+
+  const resource = state.byId.get(id) || { id, kind: "data", label: id, folder: "", refs: [] };
+  $("ide-res-bar").classList.remove("hidden");
+  $("res-folder").textContent = resource.folder || "Root";
+  $("res-label").textContent = resource.label || resource.id;
+  $("res-kind").textContent = resource.kind || "data";
+  $("res-dirty").classList.toggle("hidden", !isTabDirty(id));
+  $("btn-res-help").classList.toggle("hidden", !resource.help);
+  $("sb-resource").textContent = line ? `${id}:${line}` : id;
+
+  // Cleanup previous component cleanly before mounting next
+  if (state.activeCleanup) {
+    try { state.activeCleanup(); } catch {}
+    state.activeCleanup = null;
+  }
+
+  const mount = $("ide-mount");
+  mount.innerHTML = `<div class="ide-empty"><p>Loading ${esc(resource.label || id)}…</p></div>`;
+
+  let detail;
+  try {
+    detail = await apiGet(`/api/ide/resource?id=${encodeURIComponent(id)}`);
+  } catch (err) {
+    mount.innerHTML = `<div class="ide-empty"><h2>Unable to load resource</h2><p>${esc(err.message)}</p></div>`;
+    notify(err.message, "danger");
+    return;
+  }
+  state.activeDetail = detail;
+  renderInspector();
+
+  const ctx = makeComponentCtx(resource, detail, line);
+  mount.innerHTML = "";
+
+  try {
+    const kind = (resource.kind || "").toLowerCase();
+    let cleanup = null;
+
+    if (kind === "palette") {
+      await mountGenericPaletteLab(mount, resource.label || id.split(":").pop());
+    } else if (kind === "save" || kind === "test") {
+      cleanup = await mountPlay(mount, ctx);
+    } else if ((kind === "map" || kind === "room") && (detail.grid || detail.editable)) {
+      cleanup = await mountAssist(mount, ctx);
+    } else if (
+      kind === "lua" ||
+      kind === "string" ||
+      kind === "cutscene" ||
+      kind === "opening" ||
+      kind === "ending" ||
+      detail.language === "lua" ||
+      (detail.editable && typeof detail.text === "string")
+    ) {
+      cleanup = await mountEditor(mount, ctx);
+    } else {
+      renderFallbackView(mount, resource, detail);
+    }
+    if (typeof cleanup === "function") {
+      state.activeCleanup = cleanup;
+    }
+  } catch (err) {
+    renderFallbackView(mount, resource, detail, err.message);
+  }
+}
+
+function renderFallbackView(container, resource, detail, errorMsg = null) {
+  const parts = [];
+  if (errorMsg) {
+    parts.push(`<div class="ide-ins-text" style="border-color:var(--warn)">Fallback viewer (${esc(errorMsg)})</div>`);
+  }
+  if (detail.imageUrl || detail.originalImageUrl) {
+    parts.push(`<div class="ide-img-compare">`);
+    if (detail.originalImageUrl) {
+      parts.push(`<figure class="ide-img-card"><figcaption>Original</figcaption><img src="${esc(detail.originalImageUrl)}" alt="Original"></figure>`);
+    }
+    if (detail.imageUrl) {
+      parts.push(`<figure class="ide-img-card"><figcaption>${detail.originalImageUrl ? "Edited" : "Preview"}</figcaption><img src="${esc(detail.imageUrl)}" alt="Preview"></figure>`);
+    }
+    parts.push(`</div>`);
+  }
+  if (typeof detail.text === "string") {
+    parts.push(`<pre class="ide-code-view">${esc(detail.text)}</pre>`);
+  } else if (detail.details) {
+    parts.push(`<div class="ide-ins-text">${esc(detail.details)}</div>`);
+  } else {
+    parts.push(`<div class="ide-empty"><p>No previewable content for ${esc(resource.label || resource.id)}.</p></div>`);
+  }
+  container.innerHTML = `<div class="ide-fallback-wrap">${parts.join("")}</div>`;
+}
+
+function closeTab(id) {
+  if (!confirmDiscardIfDirty(id)) return;
+  const idx = state.openTabs.findIndex((t) => t.id === id);
+  if (idx < 0) return;
+  state.openTabs.splice(idx, 1);
+  if (state.activeId === id) {
+    if (state.activeCleanup) {
+      try { state.activeCleanup(); } catch {}
+      state.activeCleanup = null;
+    }
+    const next = state.openTabs[Math.min(idx, state.openTabs.length - 1)];
+    if (next) {
+      openResource(next.id, null, { skipDirtyCheck: true });
+    } else {
+      state.activeId = null;
+      state.activeDetail = null;
+      $("ide-res-bar").classList.add("hidden");
+      $("ide-mount").innerHTML = `<div class="ide-empty"><h2>No open resources</h2><p>Select an item from the Explorer or press <kbd>Ctrl+K</kbd>.</p></div>`;
+      renderTabs();
+      renderInspector();
+    }
+  } else {
+    renderTabs();
+  }
+}
+
+function renderTabs() {
+  $("ide-tabs").innerHTML = state.openTabs
+    .map((t) => {
+      const r = state.byId.get(t.id);
+      const label = r ? r.label : t.id;
+      const active = t.id === state.activeId ? " active" : "";
+      const dirtyDot = t.dirty ? `<span class="ide-tab-dirty" title="Unsaved changes"></span>` : "";
+      return `<div class="ide-tab${active}" role="tab" aria-selected="${t.id === state.activeId}" data-tab-id="${esc(t.id)}">
+        ${dirtyDot}<span>${esc(label)}</span>
+        <button class="ide-tab-close" data-close-tab="${esc(t.id)}" aria-label="Close ${esc(label)}">×</button>
+      </div>`;
+    })
+    .join("");
+}
+
+function updateHistoryButtons() {
+  $("btn-hist-back").disabled = state.historyIdx <= 0;
+  $("btn-hist-fwd").disabled = state.historyIdx < 0 || state.historyIdx >= state.history.length - 1;
+}
+
+function navigateHistory(delta) {
+  const nextIdx = state.historyIdx + delta;
+  if (nextIdx < 0 || nextIdx >= state.history.length) return;
+  const target = state.history[nextIdx];
+  if (state.activeId && state.activeId !== target.id && !confirmDiscardIfDirty(state.activeId)) return;
+  state.historyIdx = nextIdx;
+  updateHistoryButtons();
+  openResource(target.id, target.line, { skipHistory: true, skipDirtyCheck: true });
+}
+
+// ==================== INSPECTOR: DETAILS, OUTBOUND & INBOUND REFS ====================
+
+function renderInspector() {
+  const res = state.activeId ? state.byId.get(state.activeId) : null;
+  const det = state.activeDetail;
+
+  $("ins-details").textContent = det && det.details ? det.details : res ? `${res.folder || "Root"} · ${res.kind}` : "No resource open.";
+
+  // Merge outbound refs from resource index and detail
+  const outMap = new Map();
+  for (const ref of (res?.refs || []).concat(det?.refs || [])) {
+    if (!ref || !ref.id) continue;
+    const key = `${ref.id}:${ref.line ?? ""}`;
+    if (!outMap.has(key)) outMap.set(key, ref);
+  }
+  const outbound = Array.from(outMap.values());
+  $("ins-out-count").textContent = String(outbound.length);
+  $("ins-outbound").innerHTML = outbound.length
+    ? outbound
+        .map((r) => `<button class="ide-ref-item" data-jump-id="${esc(r.id)}" data-jump-line="${r.line ?? ""}">
+          <span>${esc(r.label || r.id)}</span>
+          <span class="ide-ref-meta">${r.line ? `:${r.line}` : ""}</span>
+        </button>`)
+        .join("")
+    : `<div class="ide-muted">None</div>`;
+
+  // Inbound backlinks
+  const inbound = state.activeId ? state.backlinks.get(state.activeId) || [] : [];
+  $("ins-in-count").textContent = String(inbound.length);
+  $("ins-inbound").innerHTML = inbound.length
+    ? inbound
+        .map((r) => `<button class="ide-ref-item" data-jump-id="${esc(r.fromId)}" data-jump-line="${r.line ?? ""}">
+          <span>${esc(r.fromLabel)}</span>
+          <span class="ide-ref-meta">${esc(r.fromKind)}${r.line ? `:${r.line}` : ""}</span>
+        </button>`)
+        .join("")
+    : `<div class="ide-muted">None</div>`;
+
+  // Recent history
+  const recent = state.history.slice(-8).reverse();
+  $("ins-history").innerHTML = recent.length
+    ? recent
+        .map((h) => {
+          const item = state.byId.get(h.id);
+          return `<button class="ide-ref-item" data-jump-id="${esc(h.id)}" data-jump-line="${h.line ?? ""}">
+            <span>${esc(item ? item.label : h.id)}</span>
+            <span class="ide-ref-meta">${h.line ? `:${h.line}` : ""}</span>
+          </button>`;
+        })
+        .join("")
+    : `<div class="ide-muted">Empty</div>`;
+}
+
+// ==================== GENERIC PALETTE LAB & A/B COMPARE ====================
+
+function bgr555ToHex(v) {
+  const c = v & 0x7fff;
+  const r = Math.round(((c & 31) * 255) / 31);
+  const g = Math.round((((c >> 5) & 31) * 255) / 31);
+  const b = Math.round((((c >> 10) & 31) * 255) / 31);
+  return "#" + [r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBgr555(h) {
+  const n = parseInt(String(h || "#000000").replace("#", ""), 16) || 0;
+  const r5 = Math.round((((n >> 16) & 255) * 31) / 255);
+  const g5 = Math.round((((n >> 8) & 255) * 31) / 255);
+  const b5 = Math.round(((n & 255) * 31) / 255);
+  return (b5 << 10) | (g5 << 5) | r5;
+}
+
+async function mountGenericPaletteLab(container, preferredId = null) {
+  let list = [];
+  try {
+    const res = await apiGet("/api/palettes");
+    list = res.palettes || [];
+  } catch (err) {
+    container.innerHTML = `<div class="ide-empty"><h2>Palette Lab</h2><p>${esc(err.message)}</p></div>`;
+    return;
+  }
+  state.palettes = list;
+  if (list.length === 0) {
+    container.innerHTML = `<div class="ide-empty"><h2>No BGR555 Palettes Found</h2><p>No <code>ir/kintsugi/palettes/pal_*.json</code> files detected in this workspace.</p></div>`;
+    return;
+  }
+  const initialId = (preferredId && list.some((p) => p.id === preferredId)) ? preferredId : list[0].id;
+  container.innerHTML = `
+    <div class="ide-toolbar">
+      <select id="ide-pal-sel" class="ide-select">${list.map((p) => `<option value="${esc(p.id)}"${p.id === initialId ? " selected" : ""}>${esc((p.featured ? "★ " : "") + p.label)} (${esc(p.id)})</option>`).join("")}</select>
+      <input id="ide-pal-picker" type="color" value="#4c9be8" title="Edit selected swatch">
+      <input id="ide-pal-cg" class="ide-input ide-mono" style="width:74px" type="number" min="0" max="255" value="16" title="CGRAM start index">
+      <button id="ide-pal-poke" class="ide-btn">Live Poke CGRAM</button>
+      <button id="ide-pal-save" class="ide-btn ide-btn-primary">Save IR</button>
+      <button id="ide-pal-reload" class="ide-btn">Pack &amp; Hot-Reload</button>
+    </div>
+    <div id="ide-pal-grid" class="ide-pal-grid"></div>`;
+
+  const loadPal = async (pid) => {
+    const d = await apiGet(`/api/palettes/${encodeURIComponent(pid)}`);
+    state.curPal = d;
+    state.palRows = d.rows.map((r) => r.map((c) => parseInt(String(c).replace(/^0x/i, ""), 16) & 0x7fff));
+    state.palSelRow = 0;
+    state.palSelCol = 1;
+    container.querySelector("#ide-pal-cg").value = String(d.default_cgram_start ?? 16);
+    drawPal();
+  };
+
+  const drawPal = () => {
+    const cg = Number(container.querySelector("#ide-pal-cg").value) || 0;
+    const grid = container.querySelector("#ide-pal-grid");
+    grid.innerHTML = state.palRows
+      .map((row, ri) => `<div class="ide-pal-row">
+        <span class="ide-mono ide-muted" style="min-width:92px">R${ri} CG ${cg + ri * 16}</span>
+        <div class="ide-pal-swatches">${row.map((v, ci) => `<div class="ide-pal-swatch${ri === state.palSelRow && ci === state.palSelCol ? " active" : ""}" data-r="${ri}" data-c="${ci}" style="background:${bgr555ToHex(v)}" title="0x${v.toString(16).padStart(4, "0")}"></div>`).join("")}</div>
+      </div>`)
+      .join("");
+    const curVal = state.palRows[state.palSelRow]?.[state.palSelCol] ?? 0;
+    container.querySelector("#ide-pal-picker").value = bgr555ToHex(curVal);
+  };
+
+  container.querySelector("#ide-pal-sel").addEventListener("change", (e) => loadPal(e.target.value));
+  container.querySelector("#ide-pal-grid").addEventListener("click", (e) => {
+    const sw = e.target.closest(".ide-pal-swatch");
+    if (!sw) return;
+    state.palSelRow = Number(sw.dataset.r);
+    state.palSelCol = Number(sw.dataset.c);
+    drawPal();
+  });
+  container.querySelector("#ide-pal-picker").addEventListener("input", (e) => {
+    state.palRows[state.palSelRow][state.palSelCol] = hexToBgr555(e.target.value);
+    drawPal();
+  });
+  container.querySelector("#ide-pal-poke").addEventListener("click", async () => {
+    try {
+      const res = await apiPost(`/api/palettes/${encodeURIComponent(state.curPal.id)}/poke`, {
+        cgram_start: Number(container.querySelector("#ide-pal-cg").value) || 0,
+        rows: state.palRows.map((r) => r.map((v) => "0x" + v.toString(16).padStart(4, "0"))),
+      });
+      notify(`Poked ${res.color_count} colors into CGRAM ${res.cgram_start}`, "ok");
+    } catch (err) { notify(err.message, "danger"); }
+  });
+  container.querySelector("#ide-pal-save").addEventListener("click", async () => {
+    try {
+      await apiPost(`/api/palettes/${encodeURIComponent(state.curPal.id)}`, {
+        sync_extra: Boolean(state.curPal.sync_extra),
+        rows: state.palRows.map((r) => r.map((v) => "0x" + v.toString(16).padStart(4, "0"))),
+      });
+      notify(`Saved ${state.curPal.id}.json`, "ok");
+    } catch (err) { notify(err.message, "danger"); }
+  });
+  container.querySelector("#ide-pal-reload").addEventListener("click", async () => {
+    try {
+      const r = await apiPost("/api/pack-and-reload", {});
+      notify(`Packed ${r.size_bytes} B (${r.checksum_hex})`, "ok");
+    } catch (err) { notify(err.message, "danger"); }
+  });
+
+  await loadPal(initialId);
+}
+
+function mountGenericAbCompare(container) {
+  if (state.cmpMounted) return;
+  const s = state.status || {};
+  if (!s.sylph_enabled && !s.sylph_compare_enabled) {
+    container.innerHTML = `<div class="ide-empty"><h2>Live A/B Comparator</h2><p>Start with <code>--sylph-url</code> and <code>--sylph-compare-url</code> to compare two live Sylph instances in lockstep.</p></div>`;
+    return;
+  }
+  state.cmpMounted = true;
+  container.innerHTML = `
+    <div class="ide-toolbar">
+      <button class="ide-btn" data-ab-mode="wipe">Split-Wipe</button>
+      <button class="ide-btn" data-ab-mode="side">Side-by-Side</button>
+      <button class="ide-btn" data-ab-mode="flip">Flip (Tab)</button>
+      <input id="ide-ab-slider" type="range" min="0" max="100" value="50">
+      <button id="ide-ab-sync" class="ide-btn">Sync State A → B</button>
+      <button id="ide-ab-reload" class="ide-btn ide-btn-primary">Pack &amp; Hot-Reload B</button>
+    </div>
+    <div class="ide-ab-stage" tabindex="0">
+      <div id="ide-ab-vp" class="ide-ab-viewport mode-wipe">
+        <div id="ide-ab-a" class="ide-ab-pane"><iframe id="ide-ab-fa" class="ide-ab-iframe" src="${s.sylph_enabled ? "/embed/sylph-a/?view=play&embed=1" : "about:blank"}" title="Sylph A"></iframe></div>
+        <div id="ide-ab-b" class="ide-ab-pane"><iframe id="ide-ab-fb" class="ide-ab-iframe" src="${s.sylph_compare_enabled ? "/embed/sylph-b/?view=play&embed=1&muted=1" : "about:blank"}" title="Sylph B"></iframe></div>
+        <div id="ide-ab-handle" class="ide-ab-handle"></div>
+      </div>
+    </div>`;
+
+  const applyAb = () => {
+    const vp = container.querySelector("#ide-ab-vp");
+    vp.className = `ide-ab-viewport mode-${state.cmpMode}`;
+    const pa = container.querySelector("#ide-ab-a");
+    const pb = container.querySelector("#ide-ab-b");
+    if (state.cmpMode === "wipe") {
+      pa.style.display = ""; pb.style.display = "";
+      pb.style.clipPath = `inset(0 0 0 ${state.cmpWipePct}%)`;
+      container.querySelector("#ide-ab-handle").style.left = `${state.cmpWipePct}%`;
+    } else if (state.cmpMode === "side") {
+      pa.style.display = ""; pb.style.display = ""; pb.style.clipPath = "none";
+    } else {
+      pb.style.clipPath = "none";
+      pa.style.display = state.cmpFlipB ? "none" : "";
+      pb.style.display = state.cmpFlipB ? "" : "none";
+    }
+  };
+  container.querySelectorAll("[data-ab-mode]").forEach((b) =>
+    b.addEventListener("click", () => { state.cmpMode = b.dataset.abMode; applyAb(); })
+  );
+  container.querySelector("#ide-ab-slider").addEventListener("input", (e) => {
+    state.cmpWipePct = Number(e.target.value);
+    applyAb();
+  });
+  container.querySelector("#ide-ab-sync").addEventListener("click", () =>
+    apiPost("/api/sylph/sync-ab", {}).then(() => notify("Synced state A → B", "ok")).catch((e) => notify(e.message, "danger"))
+  );
+  container.querySelector("#ide-ab-reload").addEventListener("click", () =>
+    apiPost("/api/pack-and-reload", { target: "b" }).then(() => notify("Packed & hot-reloaded B", "ok")).catch((e) => notify(e.message, "danger"))
+  );
+  applyAb();
+}
+
+// ==================== QUICK OPEN & HELP POPOVER ====================
+
+function openQuickOpen() {
+  $("quick-open-modal").classList.remove("hidden");
+  $("qo-input").value = "";
+  renderQuickOpenResults();
+  $("qo-input").focus();
+}
+
+function closeQuickOpen() {
+  $("quick-open-modal").classList.add("hidden");
+}
+
+function renderQuickOpenResults() {
+  const q = ($("qo-input").value || "").trim().toLowerCase();
+  state.qoMatches = state.resources
+    .filter((r) => !q || (r.label || "").toLowerCase().includes(q) || (r.folder || "").toLowerCase().includes(q) || (r.kind || "").toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+    .slice(0, 30);
+  state.qoIdx = 0;
+  $("qo-results").innerHTML = state.qoMatches
+    .map((r, i) => `<div class="ide-qo-item${i === 0 ? " active" : ""}" role="option" data-qo-idx="${i}">
+      <span>${esc(r.label || r.id)} <span class="ide-muted">· ${esc(r.folder || "")}</span></span>
+      <span class="ide-badge">${esc(r.kind || "")}</span>
+    </div>`)
+    .join("");
+}
+
+function showHelpPopover(title, body) {
+  $("help-popover-title").textContent = title;
+  $("help-popover-body").textContent = body;
+  $("help-popover").classList.remove("hidden");
+}
+
+// ==================== EVENTS & KEYBOARD NAVIGATION ====================
+
+function bindEvents() {
+  document.querySelectorAll(".ide-view-btn").forEach((b) =>
+    b.addEventListener("click", () => switchWorkspaceView(b.dataset.wsView))
+  );
+  $("btn-hist-back").addEventListener("click", () => navigateHistory(-1));
+  $("btn-hist-fwd").addEventListener("click", () => navigateHistory(1));
+  $("btn-quick-open").addEventListener("click", openQuickOpen);
+  $("btn-refresh-index").addEventListener("click", () => loadResourceIndex().then(() => notify("Resource index refreshed", "ok")));
+  $("btn-toggle-explorer").addEventListener("click", () => $("ide-explorer").classList.toggle("hidden"));
+  $("btn-toggle-inspector").addEventListener("click", () => $("ide-inspector").classList.toggle("hidden"));
+  $("btn-help-popover").addEventListener("click", () =>
+    showHelpPopover(
+      "Keyboard Shortcuts",
+      "Ctrl+K / Cmd+K : Quick Open resource\nAlt+Left / Alt+Right : History Back / Forward\nCtrl+B : Toggle Explorer\nExplorer Arrows + Enter : Navigate & open folders/items\nTab (in A/B Compare) : Flip A / B"
+    )
+  );
+  $("btn-res-help").addEventListener("click", () => {
+    const r = state.activeId ? state.byId.get(state.activeId) : null;
+    if (r && r.help) showHelpPopover(`Help · ${r.label}`, r.help);
+  });
+  $("btn-close-popover").addEventListener("click", () => $("help-popover").classList.add("hidden"));
+  $("btn-res-reload").addEventListener("click", () => {
+    if (state.activeId && confirmDiscardIfDirty(state.activeId)) {
+      openResource(state.activeId, null, { skipHistory: true, skipDirtyCheck: true });
+    }
+  });
+
+  $("explorer-search").addEventListener("input", renderExplorerTree);
+  $("explorer-kind-bar").addEventListener("click", (ev) => {
+    const chip = ev.target.closest("[data-kind]");
+    if (!chip) return;
+    state.selectedKind = chip.dataset.kind;
+    renderKindFilterBar();
+    renderExplorerTree();
+  });
+
+  $("explorer-tree").addEventListener("click", (ev) => {
+    const rowEl = ev.target.closest("[data-tree-idx]");
+    if (!rowEl) return;
+    const idx = Number(rowEl.dataset.treeIdx);
+    state.focusedTreeIdx = idx;
+    const row = state.treeRows[idx];
+    if (!row) return;
+    if (row.type === "folder") {
+      if (state.collapsedFolders.has(row.path)) state.collapsedFolders.delete(row.path);
+      else state.collapsedFolders.add(row.path);
+      renderExplorerTree();
+    } else {
+      openResource(row.resource.id);
+    }
+  });
+
+  $("explorer-tree").addEventListener("keydown", (ev) => {
+    if (state.treeRows.length === 0) return;
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      state.focusedTreeIdx = Math.min(state.treeRows.length - 1, state.focusedTreeIdx + 1);
+      renderExplorerTree();
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      state.focusedTreeIdx = Math.max(0, state.focusedTreeIdx - 1);
+      renderExplorerTree();
+    } else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+      const row = state.treeRows[state.focusedTreeIdx];
+      if (row && row.type === "folder") {
+        ev.preventDefault();
+        if (ev.key === "ArrowRight") state.collapsedFolders.delete(row.path);
+        else state.collapsedFolders.add(row.path);
+        renderExplorerTree();
+      }
+    } else if (ev.key === "Enter") {
+      const row = state.treeRows[state.focusedTreeIdx];
+      if (!row) return;
+      ev.preventDefault();
+      if (row.type === "folder") {
+        if (state.collapsedFolders.has(row.path)) state.collapsedFolders.delete(row.path);
+        else state.collapsedFolders.add(row.path);
+        renderExplorerTree();
+      } else {
+        openResource(row.resource.id);
+      }
+    }
+  });
+
+  $("ide-tabs").addEventListener("click", (ev) => {
+    const closeBtn = ev.target.closest("[data-close-tab]");
+    if (closeBtn) {
+      ev.stopPropagation();
+      closeTab(closeBtn.dataset.closeTab);
+      return;
+    }
+    const tab = ev.target.closest("[data-tab-id]");
+    if (tab) openResource(tab.dataset.tabId);
+  });
+
+  $("inspector-body").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-jump-id]");
+    if (!btn) return;
+    const line = btn.dataset.jumpLine ? Number(btn.dataset.jumpLine) : null;
+    openResource(btn.dataset.jumpId, Number.isFinite(line) ? line : null);
+  });
+
+  // Quick Open events
+  document.querySelectorAll("[data-close-qo]").forEach((el) => el.addEventListener("click", closeQuickOpen));
+  $("qo-input").addEventListener("input", renderQuickOpenResults);
+  $("qo-input").addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") { closeQuickOpen(); return; }
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      state.qoIdx = Math.min(state.qoMatches.length - 1, state.qoIdx + 1);
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      state.qoIdx = Math.max(0, state.qoIdx - 1);
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      const target = state.qoMatches[state.qoIdx];
+      closeQuickOpen();
+      if (target) openResource(target.id);
+      return;
+    }
+    $("qo-results").querySelectorAll(".ide-qo-item").forEach((el, i) => el.classList.toggle("active", i === state.qoIdx));
+  });
+  $("qo-results").addEventListener("click", (ev) => {
+    const item = ev.target.closest("[data-qo-idx]");
+    if (!item) return;
+    const target = state.qoMatches[Number(item.dataset.qoIdx)];
+    closeQuickOpen();
+    if (target) openResource(target.id);
+  });
+
+  // Global shortcuts
+  window.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      openQuickOpen();
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "b") {
+      ev.preventDefault();
+      $("ide-explorer").classList.toggle("hidden");
+    } else if (ev.altKey && ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      navigateHistory(-1);
+    } else if (ev.altKey && ev.key === "ArrowRight") {
+      ev.preventDefault();
+      navigateHistory(1);
+    } else if (ev.key === "Escape") {
+      $("help-popover").classList.add("hidden");
+      closeQuickOpen();
+    }
+  });
+
+  // Prevent accidental data loss on browser reload/close
+  window.addEventListener("beforeunload", (ev) => {
+    if (anyTabDirty()) {
+      ev.preventDefault();
+      ev.returnValue = "";
+    }
+  });
+}
+
+async function boot() {
+  bindEvents();
+  try {
+    await loadStatus();
+    await loadResourceIndex();
+    if (state.resources.length > 0 && !state.activeId) {
+      await openResource(state.resources[0].id, null, { skipDirtyCheck: true });
+    }
+  } catch (err) {
+    notify(`IDE init error: ${err.message}`, "danger");
+  }
+}
+
+boot();

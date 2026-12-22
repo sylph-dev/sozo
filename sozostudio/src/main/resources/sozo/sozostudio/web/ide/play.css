@@ -1,0 +1,104 @@
+/* Scoped Play & Replay Tests stylesheet */
+.ide-play {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  color: var(--text);
+  overflow: auto;
+  max-height: 100%;
+  padding: 1rem;
+  overflow-wrap: anywhere;
+}
+.ide-play output {
+  color: var(--accent);
+  font-size: 12px;
+}
+.ide-play .ide-play-views {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 1rem;
+}
+.ide-play :is(fieldset, .ide-play-views section) {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  padding: 0.85rem;
+}
+.ide-play iframe {
+  width: 100%;
+  height: clamp(18rem, 42vh, 36rem);
+  display: block;
+  border: 0;
+  background: var(--bg);
+}
+.ide-play h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0.5rem 0;
+}
+.ide-play :is(fieldset > div, article) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.55rem;
+  padding: 0.55rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.ide-play :is(p, label, code) {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ide-play label {
+  display: grid;
+  gap: 0.25rem;
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+.ide-play :is(button, input, select) {
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.4rem 0.6rem;
+}
+.ide-play button:enabled {
+  cursor: pointer;
+}
+.ide-play button:enabled:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ide-play :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ide-play article strong {
+  flex-basis: 100%;
+}
+.ide-play code {
+  flex: 1 1 14rem;
+  font-family: var(--font-mono, monospace);
+}
+.ide-play ol {
+  padding: 0;
+  list-style: none;
+  max-height: 18rem;
+  overflow: auto;
+}
+.ide-play li {
+  white-space: pre-wrap;
+  border-inline-start: 3px solid #df8962;
+  padding: 0.55rem;
+  margin-bottom: 0.4rem;
+  background: var(--bg);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+.ide-play li[data-status="PASS"] {
+  border-color: var(--accent);
+}

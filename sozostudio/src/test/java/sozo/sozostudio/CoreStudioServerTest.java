@@ -96,13 +96,55 @@ public final class CoreStudioServerTest {
         String base = "http://127.0.0.1:" + server.port();
         HttpClient client = HttpClient.newHttpClient();
 
-        // 1. Static Core UI
+        // 1. Primary IDE at / + modular /ide/{shell,editor,play,assist}.{js,css} + preserved /classic/
         HttpResponse<String> htmlResp =
             client.send(
                 HttpRequest.newBuilder(URI.create(base + "/")).GET().build(),
                 HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         assertEquals(200, htmlResp.statusCode());
-        assertTrue(htmlResp.body().contains("SOZO STUDIO"));
+        assertTrue(htmlResp.body().contains("/ide/shell.js"));
+        assertTrue(htmlResp.body().contains("/ide/editor.css"));
+        assertTrue(htmlResp.body().contains("/ide/play.css"));
+        assertTrue(htmlResp.body().contains("/ide/assist.css"));
+
+        for (String asset :
+            List.of(
+                "/ide/shell.js",
+                "/ide/shell.css",
+                "/ide/editor.js",
+                "/ide/editor.css",
+                "/ide/play.js",
+                "/ide/play.css",
+                "/ide/assist.js",
+                "/ide/assist.css")) {
+          HttpResponse<String> aResp =
+              client.send(
+                  HttpRequest.newBuilder(URI.create(base + asset)).GET().build(),
+                  HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+          assertEquals("Expected 200 for " + asset, 200, aResp.statusCode());
+        }
+
+        HttpResponse<String> classicHtml =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/classic/")).GET().build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, classicHtml.statusCode());
+        assertTrue(classicHtml.body().contains("/classic/style.css"));
+        assertTrue(classicHtml.body().contains("/classic/app.js"));
+        assertEquals(
+            200,
+            client
+                .send(
+                    HttpRequest.newBuilder(URI.create(base + "/classic/style.css")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                .statusCode());
+        assertEquals(
+            200,
+            client
+                .send(
+                    HttpRequest.newBuilder(URI.create(base + "/classic/app.js")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                .statusCode());
 
         // 2. /api/status
         HttpResponse<String> statusResp =
@@ -139,7 +181,7 @@ public final class CoreStudioServerTest {
             logB.stream()
                 .anyMatch(s -> s.contains("pwd=sylph") && s.contains("\"sylph_mem\"") && s.contains("\"cgram\"")));
 
-        // 4. Unsafe Sylph tool blocked with 403
+        // 4. Unsafe Sylph tool & arbitrary file operations blocked with 403; named save/load allowed
         HttpResponse<String> blocked =
             client.send(
                 HttpRequest.newBuilder(URI.create(base + "/api/sylph/tool"))
@@ -150,6 +192,135 @@ public final class CoreStudioServerTest {
                     .build(),
                 HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         assertEquals(403, blocked.statusCode());
+
+        HttpResponse<String> blockedImport =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/sylph/tool"))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"tool\":\"sylph_state\",\"args\":{\"op\":\"import\",\"slot\":\"/tmp/x.state\"}}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(403, blockedImport.statusCode());
+
+        HttpResponse<String> allowedNamedSave =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/sylph/tool"))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"tool\":\"sylph_state\",\"args\":{\"op\":\"save\",\"slot\":\"boss_door\"}}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, allowedNamedSave.statusCode());
+
+        HttpResponse<String> blockedReloadOutsideBuild =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/sylph/tool"))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"tool\":\"sylph_reload_rom\",\"args\":{\"path\":\"/etc/passwd\"}}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(403, blockedReloadOutsideBuild.statusCode());
+
+        // sylph_sim with commit != "none" must be rejected with 403; commit="none" allowed
+        HttpResponse<String> blockedSimCommit =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/sylph/tool"))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"tool\":\"sylph_sim\",\"args\":{\"from_slot\":\"s1\",\"candidates\":[\"A*2\"],\"commit\":\"first\"}}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(403, blockedSimCommit.statusCode());
+
+        HttpResponse<String> blockedSimAutoCommit =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/sylph/tool"))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"tool\":\"sylph_sim\",\"args\":{\"from_slot\":\"s1\",\"candidates\":[\"A*2\"],\"auto_commit\":true}}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(403, blockedSimAutoCommit.statusCode());
+
+        HttpResponse<String> allowedSimNone =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/sylph/tool"))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"tool\":\"sylph_sim\",\"args\":{\"from_slot\":\"s1\",\"candidates\":[\"A*2\"],\"commit\":\"none\"}}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, allowedSimNone.statusCode());
+
+        // 4b. Fallback IDE resource discovery, optimistic revision save & 409 stale detection
+        Path modsLua = projectDir.resolve("mods/lua");
+        Files.createDirectories(modsLua);
+        Files.writeString(modsLua.resolve("hello.lua"), "-- v1\n", StandardCharsets.UTF_8);
+
+        HttpResponse<String> resList =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/ide/resources")).GET().build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, resList.statusCode());
+        JsonArray resources = JsonParser.parseObject(resList.body()).getArray("resources");
+        assertTrue(resources.size() >= 2);
+
+        String luaId = "core:mod:lua/hello.lua";
+        HttpResponse<String> resDetail =
+            client.send(
+                HttpRequest.newBuilder(
+                        URI.create(
+                            base
+                                + "/api/ide/resource?id="
+                                + java.net.URLEncoder.encode(luaId, StandardCharsets.UTF_8)))
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, resDetail.statusCode());
+        JsonObject detail = JsonParser.parseObject(resDetail.body());
+        assertEquals("lua", detail.getString("language"));
+        assertTrue(detail.getBool("editable"));
+        String rev1 = detail.getString("revision");
+
+        HttpResponse<String> saveOk =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/ide/resource"))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"id\":\"" + luaId + "\",\"text\":\"-- v2\\n\",\"revision\":\"" + rev1 + "\"}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, saveOk.statusCode());
+        assertEquals("-- v2\n", Files.readString(modsLua.resolve("hello.lua"), StandardCharsets.UTF_8));
+
+        // Re-submitting stale rev1 must return 409 Conflict
+        HttpResponse<String> saveStale =
+            client.send(
+                HttpRequest.newBuilder(URI.create(base + "/api/ide/resource"))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"id\":\"" + luaId + "\",\"text\":\"-- stale\\n\",\"revision\":\"" + rev1 + "\"}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(409, saveStale.statusCode());
 
         // 5. Embedded iframe proxy rewrites paths & injects X-Sylph-Password
         HttpResponse<String> embedB =

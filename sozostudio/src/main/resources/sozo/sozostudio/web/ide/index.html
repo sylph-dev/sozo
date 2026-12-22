@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sozo IDE</title>
+  <link rel="stylesheet" href="/ide/shell.css">
+  <link rel="stylesheet" href="/ide/editor.css">
+  <link rel="stylesheet" href="/ide/play.css">
+  <link rel="stylesheet" href="/ide/assist.css">
+</head>
+<body>
+  <header class="ide-topbar" role="banner">
+    <div class="ide-brand">
+      <span id="ide-brand-dot" class="ide-brand-dot" aria-hidden="true"></span>
+      <span id="ide-brand-title" class="ide-brand-title">Sozo Studio</span>
+      <span id="ide-brand-sub" class="ide-badge">IDE</span>
+    </div>
+
+    <div class="ide-nav-controls" aria-label="Navigation history">
+      <button id="btn-hist-back" class="ide-icon-btn" title="Back (Alt+Left)" disabled aria-label="Navigate back">←</button>
+      <button id="btn-hist-fwd" class="ide-icon-btn" title="Forward (Alt+Right)" disabled aria-label="Navigate forward">→</button>
+    </div>
+
+    <button id="btn-quick-open" class="ide-quick-open" title="Quick Open (Ctrl+K)">
+      <span>Search resources…</span>
+      <kbd>Ctrl+K</kbd>
+    </button>
+
+    <nav class="ide-views" aria-label="Workspace tools">
+      <button class="ide-view-btn active" data-ws-view="workbench" id="btn-ws-workbench">Workbench</button>
+      <button class="ide-view-btn" data-ws-view="play" id="btn-ws-play">Play &amp; Tests</button>
+      <button class="ide-view-btn" data-ws-view="palettes" id="btn-ws-palettes">Palette Lab</button>
+      <button class="ide-view-btn" data-ws-view="compare" id="btn-ws-compare">A/B Compare</button>
+      <button class="ide-view-btn" data-ws-view="classic" id="btn-ws-classic" title="Embedded classic studio UI (/classic/)">Classic</button>
+    </nav>
+
+    <div class="ide-top-actions">
+      <button id="btn-toggle-explorer" class="ide-icon-btn" title="Toggle Explorer (Ctrl+B)" aria-label="Toggle Explorer">◧</button>
+      <button id="btn-toggle-inspector" class="ide-icon-btn" title="Toggle References &amp; Details" aria-label="Toggle Inspector">◨</button>
+      <button id="btn-help-popover" class="ide-icon-btn" title="Keyboard shortcuts &amp; help (?)" aria-label="Help">?</button>
+    </div>
+  </header>
+
+  <div class="ide-body">
+    <!-- ==================== LEFT: FOLDER EXPLORER ==================== -->
+    <aside id="ide-explorer" class="ide-explorer" aria-label="Resource Explorer">
+      <div class="ide-pane-header">
+        <span class="ide-pane-title">Explorer</span>
+        <span id="explorer-count" class="ide-count">0</span>
+        <button id="btn-refresh-index" class="ide-mini-btn" title="Refresh resource index">↻</button>
+      </div>
+      <div class="ide-explorer-filter">
+        <input id="explorer-search" class="ide-input" type="search" placeholder="Filter by name, folder, kind…" aria-label="Filter resources">
+        <div id="explorer-kind-bar" class="ide-kind-bar" role="group" aria-label="Filter by kind"></div>
+      </div>
+      <div id="explorer-tree" class="ide-tree" role="tree" tabindex="0" aria-label="Project resources"></div>
+    </aside>
+
+    <!-- ==================== CENTER: WORKBENCH / WORKSPACE VIEWS ==================== -->
+    <main class="ide-main" role="main">
+      <!-- Workbench View (Tabs + Resource Header + Component Mount) -->
+      <section id="ws-workbench" class="ide-ws-panel active">
+        <div id="ide-tabs" class="ide-tabs" role="tablist" aria-label="Open resources"></div>
+
+        <div id="ide-res-bar" class="ide-res-bar hidden">
+          <div class="ide-breadcrumb">
+            <span id="res-folder" class="ide-muted"></span>
+            <span class="ide-sep">/</span>
+            <span id="res-label" class="ide-strong"></span>
+            <span id="res-kind" class="ide-badge"></span>
+            <span id="res-dirty" class="ide-dirty-pill hidden">Unsaved</span>
+          </div>
+          <div class="ide-res-actions">
+            <button id="btn-res-help" class="ide-mini-btn hidden" title="Resource help">? Help</button>
+            <button id="btn-res-reload" class="ide-mini-btn" title="Reload resource from server">Reload</button>
+          </div>
+        </div>
+
+        <div id="ide-mount" class="ide-mount">
+          <div class="ide-empty">
+            <h2>Select a resource to begin</h2>
+            <p>Browse folders in the Explorer or press <kbd>Ctrl+K</kbd> to jump directly to any map, script, sprite, palette, or text entry.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Embedded Play & Tests View (mounted via ./play.js) -->
+      <section id="ws-play" class="ide-ws-panel">
+        <div id="ws-play-mount" class="ide-mount"></div>
+      </section>
+
+      <!-- Generic BGR555 Palette Lab View -->
+      <section id="ws-palettes" class="ide-ws-panel">
+        <div id="ws-palettes-mount" class="ide-mount"></div>
+      </section>
+
+      <!-- Generic Embedded Sylph Live A/B Comparator View -->
+      <section id="ws-compare" class="ide-ws-panel">
+        <div id="ws-compare-mount" class="ide-mount"></div>
+      </section>
+
+      <!-- Embedded Classic Studio View (/classic/) -->
+      <section id="ws-classic" class="ide-ws-panel">
+        <iframe id="classic-iframe" class="ide-full-iframe" title="Classic Studio"></iframe>
+      </section>
+    </main>
+
+    <!-- ==================== RIGHT: REFERENCES, BACKLINKS & DETAILS ==================== -->
+    <aside id="ide-inspector" class="ide-inspector" aria-label="References and Details">
+      <div class="ide-pane-header">
+        <span class="ide-pane-title">References &amp; Info</span>
+      </div>
+      <div id="inspector-body" class="ide-inspector-body">
+        <div class="ide-ins-section">
+          <div class="ide-ins-title">Details</div>
+          <div id="ins-details" class="ide-ins-text ide-muted">No resource open.</div>
+        </div>
+        <div class="ide-ins-section">
+          <div class="ide-ins-title">Outbound References <span id="ins-out-count" class="ide-count">0</span></div>
+          <div id="ins-outbound" class="ide-ref-list"></div>
+        </div>
+        <div class="ide-ins-section">
+          <div class="ide-ins-title">Inbound Backlinks <span id="ins-in-count" class="ide-count">0</span></div>
+          <div id="ins-inbound" class="ide-ref-list"></div>
+        </div>
+        <div class="ide-ins-section">
+          <div class="ide-ins-title">Recent History</div>
+          <div id="ins-history" class="ide-ref-list"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="ide-statusbar" role="status">
+    <span id="sb-project" class="ide-mono">Project: —</span>
+    <span id="sb-resource" class="ide-mono"></span>
+    <span id="sb-message" class="ide-sb-right">Ready</span>
+  </footer>
+
+  <!-- Quick Open Dialog (Ctrl+K) -->
+  <div id="quick-open-modal" class="ide-modal hidden" role="dialog" aria-modal="true" aria-label="Quick Open Resource">
+    <div class="ide-modal-backdrop" data-close-qo></div>
+    <div class="ide-qo-card">
+      <input id="qo-input" class="ide-qo-input" type="text" placeholder="Type resource label, folder, kind, or ID…" autocomplete="off">
+      <div id="qo-results" class="ide-qo-results" role="listbox"></div>
+    </div>
+  </div>
+
+  <!-- Contextual Help Popover -->
+  <div id="help-popover" class="ide-popover hidden" role="dialog" aria-label="Help">
+    <div class="ide-popover-head">
+      <strong id="help-popover-title">Keyboard Shortcuts</strong>
+      <button id="btn-close-popover" class="ide-mini-btn" aria-label="Close">✕</button>
+    </div>
+    <div id="help-popover-body" class="ide-popover-body"></div>
+  </div>
+
+  <div id="ide-toasts" class="ide-toasts" aria-live="polite"></div>
+
+  <script type="module" src="/ide/shell.js"></script>
+</body>
+</html>

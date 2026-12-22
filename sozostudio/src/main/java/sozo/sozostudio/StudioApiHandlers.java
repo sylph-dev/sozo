@@ -20,6 +20,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -92,7 +93,25 @@ public final class StudioApiHandlers {
                   "sylph_mem",
                   "sylph_reload_rom")));
 
+  private static final Set<String> SAFE_SYLPH_STATE_OPS =
+      Set.of("list", "save", "load", "delete", "info");
+  private static final Set<String> SAFE_SYLPH_SIM_ARGS =
+      Set.of(
+          "from_slot",
+          "candidates",
+          "commit",
+          "workers",
+          "lean",
+          "allow_rom_mismatch",
+          "max_frames",
+          "stop_on",
+          "seed",
+          "watch",
+          "sample_every",
+          "timeout_ms");
+
   private final CoreStudioHost host;
+  private final CoreIdeResourceProvider ideFallback;
   private final String sylphBaseUrl;
   private final String sylphCompareBaseUrl;
   private final String sylphPassword;
@@ -100,6 +119,7 @@ public final class StudioApiHandlers {
 
   StudioApiHandlers(CoreStudioHost host) {
     this.host = Objects.requireNonNull(host, "host");
+    this.ideFallback = new CoreIdeResourceProvider(host.config());
     this.sylphBaseUrl = normalizeBaseUrl(host.config().sylphUrl());
     this.sylphCompareBaseUrl = normalizeBaseUrl(host.config().sylphCompareUrl());
     this.sylphPassword = host.config().sylphPassword();
@@ -156,6 +176,13 @@ public final class StudioApiHandlers {
       throws IOException {
     String root = segs[1];
     switch (root) {
+      case "ide" -> {
+        if (host.session().handleApi(exchange, method, rawPath, segs)) {
+          return;
+        }
+        handleIdeFallback(exchange, method, rawPath, segs);
+        return;
+      }
       case "status" -> {
         if (segs.length == 2) {
           requireMethod(exchange, method, "GET");
@@ -253,6 +280,63 @@ public final class StudioApiHandlers {
     sendError(exchange, 404, "Unknown endpoint: " + rawPath);
   }
 
+  // ------------------------------------------------------------------ IDE fallback
+
+  private void handleIdeFallback(
+      HttpExchange exchange, String method, String rawPath, String[] segs) throws IOException {
+    if (segs.length == 3 && "resources".equals(segs[2])) {
+      requireMethod(exchange, method, "GET");
+      sendJson(exchange, 200, ideFallback.listResources());
+      return;
+    }
+    if (segs.length == 3 && "resource".equals(segs[2])) {
+      if ("GET".equals(method)) {
+        String id = parseQuery(exchange.getRequestURI().getRawQuery()).get("id");
+        if (id == null || id.isBlank()) {
+          sendError(exchange, 400, "Missing required query parameter: id");
+          return;
+        }
+        JsonObject detail = ideFallback.getResource(id);
+        if (detail == null) {
+          sendError(exchange, 404, "Resource not found: " + id);
+          return;
+        }
+        sendJson(exchange, 200, detail);
+        return;
+      }
+      if ("POST".equals(method)) {
+        JsonObject body = parseJsonBody(exchange);
+        String id = body.getOptionalString("id");
+        String text = body.getOptionalString("text");
+        String revision = body.getOptionalString("revision");
+        CoreIdeResourceProvider.SaveResult res = ideFallback.saveResource(id, text, revision);
+        if (!res.ok()) {
+          JsonObject.Builder err =
+              JsonObject.builder()
+                  .put("error", res.error() != null ? res.error() : "Save failed")
+                  .put("ok", false)
+                  .put("status", res.status());
+          if (res.detail() != null) {
+            err.put("current", res.detail());
+          }
+          sendJson(exchange, res.status(), err.build());
+          return;
+        }
+        sendJson(exchange, 200, res.detail());
+        return;
+      }
+      exchange.getResponseHeaders().set("Allow", "GET, POST");
+      sendError(exchange, 405, "Method not allowed: " + method);
+      return;
+    }
+    if (segs.length == 3 && "map".equals(segs[2])) {
+      requireMethod(exchange, method, "POST");
+      sendError(exchange, 501, "Map grid editing is not supported in generic studio mode");
+      return;
+    }
+    sendError(exchange, 404, "Unknown IDE endpoint: " + rawPath);
+  }
+
   // ------------------------------------------------------------------ core handlers
 
   private void handleStatus(HttpExchange exchange) throws IOException {
@@ -268,6 +352,7 @@ public final class StudioApiHandlers {
             .put("maps_dir", cfg.mapsDir().toAbsolutePath().normalize().toString())
             .put("mods_dir", cfg.modsDir().toAbsolutePath().normalize().toString())
             .put("ok", true)
+            .put("pack_reload_enabled", host.session().supportsPackRom() && (sylphBaseUrl != null || sylphCompareBaseUrl != null))
             .put("plugin_capabilities", JsonArray.ofStrings(plugin.enabledCapabilities()))
             .put("plugin_display_name", plugin.displayName())
             .put("plugin_id", plugin.id())
@@ -493,9 +578,23 @@ public final class StudioApiHandlers {
         HttpResponse<byte[]> resp =
             sendSylphPost(baseUrl, "/api/tool", JsonCanonical.formatCompactBytes(reloadReq));
         reloadStatus = resp.statusCode();
-        reloaded = reloadStatus >= 200 && reloadStatus < 300;
-        if (!reloaded) {
-          reloadError = new String(resp.body(), StandardCharsets.UTF_8);
+        String respText = new String(resp.body(), StandardCharsets.UTF_8);
+        boolean jsonOk = true;
+        try {
+          JsonObject respJson = JsonParser.parse(respText).asObject();
+          if (respJson.containsKey("ok") && !respJson.getBool("ok")) {
+            jsonOk = false;
+            reloadError = respJson.getOptionalString("error");
+            if (reloadError == null) {
+              reloadError = respText;
+            }
+          }
+        } catch (JsonException ignored) {
+          // Non-JSON response falls back to HTTP status
+        }
+        reloaded = reloadStatus >= 200 && reloadStatus < 300 && jsonOk;
+        if (!reloaded && reloadError == null) {
+          reloadError = respText;
         }
       } catch (IOException e) {
         reloadError = e.getMessage();
@@ -604,6 +703,11 @@ public final class StudioApiHandlers {
       sendError(exchange, 403, "Sylph tool is not in the Studio safe proxy allowlist: " + tool);
       return;
     }
+    String safetyErr = validateSylphToolArgs(tool, bodyText);
+    if (safetyErr != null) {
+      sendError(exchange, 403, safetyErr);
+      return;
+    }
     try {
       HttpResponse<byte[]> resp = sendSylphPost(targetBaseUrl, "/api/tool", rawBody);
       String ct = resp.headers().firstValue("Content-Type").orElse("application/json; charset=utf-8");
@@ -611,6 +715,91 @@ public final class StudioApiHandlers {
     } catch (IOException e) {
       sendError(exchange, 502, "Failed to reach Sylph Web at " + targetBaseUrl + ": " + e.getMessage());
     }
+  }
+
+  /**
+   * Enforces strict argument safety for proxied Sylph tools: {@code sylph_state} allows ONLY named
+   * save/list/load/delete/info slots (no arbitrary filesystem import/export paths), and {@code
+   * sylph_reload_rom} allows ONLY ROMs inside {@code buildDir} or matching {@code baseRomPath}.
+   */
+  private String validateSylphToolArgs(String tool, String bodyText) {
+    if (!"sylph_state".equals(tool) && !"sylph_reload_rom".equals(tool) && !"sylph_sim".equals(tool)) {
+      return null;
+    }
+    JsonObject root;
+    try {
+      root = JsonParser.parse(bodyText).asObject();
+    } catch (JsonException e) {
+      return "Invalid JSON payload for " + tool;
+    }
+    JsonObject args = root.getOptionalObject("args");
+    if (args == null) {
+      args = root.getOptionalObject("arguments");
+    }
+    if ("sylph_sim".equals(tool)) {
+      if (args == null) {
+        return null;
+      }
+      for (Map.Entry<String, JsonValue> entry : args.entries()) {
+        String key = entry.getKey();
+        if (!SAFE_SYLPH_SIM_ARGS.contains(key)) {
+          return "Disallowed sylph_sim parameter via Studio proxy: " + key;
+        }
+      }
+      if (args.containsKey("commit")) {
+        JsonValue commitVal = args.get("commit");
+        if (!commitVal.isString() || !"none".equalsIgnoreCase(commitVal.asString().trim())) {
+          return "sylph_sim commit option is disallowed via Studio proxy (must be omitted or 'none')";
+        }
+      }
+      return null;
+    }
+    if ("sylph_state".equals(tool)) {
+      if (args == null) {
+        return null;
+      }
+      String op = args.getOptionalString("op");
+      if (op == null || op.isBlank()) {
+        op = args.getOptionalString("action");
+      }
+      if (op != null && !op.isBlank()) {
+        String normOp = op.trim().toLowerCase(Locale.ROOT);
+        if (!SAFE_SYLPH_STATE_OPS.contains(normOp)) {
+          return "Disallowed sylph_state operation via proxy: " + op
+              + " (only named save/list/load/delete/info allowed)";
+        }
+      }
+      if (args.containsKey("path") || args.containsKey("file")) {
+        return "Arbitrary file path parameters are disallowed for sylph_state";
+      }
+      String slot = args.getOptionalString("slot");
+      if (slot == null) {
+        slot = args.getOptionalString("name");
+      }
+      if (slot != null && !slot.isEmpty() && !isSafeSegment(slot)) {
+        return "Invalid named state slot (must be safe identifier without path separators): " + slot;
+      }
+      return null;
+    }
+    if ("sylph_reload_rom".equals(tool)) {
+      if (args == null) {
+        return "Missing args for sylph_reload_rom";
+      }
+      String rawPath = args.getOptionalString("path");
+      if (rawPath == null || rawPath.isBlank()) {
+        return "Missing path for sylph_reload_rom";
+      }
+      Path requested = Path.of(rawPath).toAbsolutePath().normalize();
+      Path buildDir = host.config().buildDir().toAbsolutePath().normalize();
+      Path baseRom = host.config().baseRomPath();
+      boolean inBuild = requested.startsWith(buildDir);
+      boolean isBase = baseRom != null && requested.equals(baseRom.toAbsolutePath().normalize());
+      if (!inBuild && !isBase) {
+        return "sylph_reload_rom path must reside inside project build directory or match baseRomPath";
+      }
+      return null;
+    }
+    return null;
   }
 
   private void handleSylphStatus(HttpExchange exchange, String targetBaseUrl) throws IOException {
@@ -654,7 +843,7 @@ public final class StudioApiHandlers {
       rb.header("X-Sylph-Password", sylphPassword);
     }
 
-    if ("/events".equals(subPath) && "GET".equals(method)) {
+    if (("/events".equals(subPath) || "/api/play/stream".equals(subPath)) && "GET".equals(method)) {
       HttpRequest req = rb.GET().build();
       try {
         HttpResponse<InputStream> resp =
@@ -713,6 +902,7 @@ public final class StudioApiHandlers {
   static String rewriteSylphEmbedHtml(String html, String mountPrefix) {
     return html.replace("'/api/", "'" + mountPrefix + "/api/")
         .replace("\"/api/", "\"" + mountPrefix + "/api/")
+        .replace("`/api/", "`" + mountPrefix + "/api/")
         .replace("'/events'", "'" + mountPrefix + "/events'")
         .replace("\"/events\"", "\"" + mountPrefix + "/events\"")
         .replace("'/frame.png'", "'" + mountPrefix + "/frame.png'")

@@ -40,10 +40,16 @@ public final class CoreStudioHost {
       List<String> availablePlugins) {}
 
   CoreStudioHost(SozoStudioServer.Config config) throws IOException {
+    this(config, null);
+  }
+
+  CoreStudioHost(SozoStudioServer.Config config, SozoStudioPlugin pluginOverride) throws IOException {
     this.config = Objects.requireNonNull(config, "config");
     this.gamePlugin = detectActiveGamePlugin(config);
     this.studioPlugin =
-        SozoStudioPluginRegistry.loadDefault().resolve(config.gameId(), gamePlugin.id());
+        pluginOverride != null
+            ? pluginOverride
+            : SozoStudioPluginRegistry.loadDefault().resolve(config.gameId(), gamePlugin.id());
     this.session = studioPlugin.createSession(config);
     this.paletteStore = new CorePaletteStore(config.kintsugiDir(), studioPlugin);
   }
