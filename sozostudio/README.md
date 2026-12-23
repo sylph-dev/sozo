@@ -12,6 +12,34 @@ Pure game-agnostic SNES authoring IDE, Studio SDK, and embedded HTTP host (`sozo
 
 Use **⇄** in a panel header to change docking. Drag a divider or focus it and press the arrow keys to resize it. **Home** and **End** jump to the size limits; **Enter** resets the divider. The browser remembers the layout and open tabs. Use **Reset layout** from the command palette to start over. Save edits before reloading.
 
+## Access and sign-in
+
+Studio listens on `127.0.0.1` by default. Without a Studio password, any local process
+can use the editor and its configured emulator connections. For local sign-in, provide a
+strong, unique `SOZO_STUDIO_PASSWORD` through your launcher's protected environment.
+`--password` overrides it but command-line arguments may be visible to other users.
+`--sylph-password` is independent: it authorizes outbound emulator requests only.
+Never put credentials in URLs. Trust only the configured plugins and upstreams.
+
+Open `/` to sign in. A form POST to `/login` creates a random server-side session
+with an eight-hour lifetime. The IDE's **Sign out** button posts to `/logout`;
+restarting also invalidates sessions. Existing streams stop forwarding new chunks
+once their session is invalid. Sign-out does not erase local editor history. Local
+CLI clients can POST form-encoded `password` and use a private cookie jar; only direct
+loopback clients without browser origin metadata may omit `Origin` on writes.
+
+**Network access requires an approved identity-restricted HTTPS ingress.** Studio
+itself speaks plain HTTP. Restrict backend access to the trusted ingress, secure the
+backend transport and rate-limit login there. Do not expose the listener directly.
+A non-loopback bind additionally requires both a password and `--public-origin`
+(e.g. `https://studio.example.org`, no path). Mount at `/`, preserve the public
+`Host` and exact `Origin` on writes, and disable buffering for event and video streams.
+Studio ignores forwarded headers. Public-origin cookies require HTTPS and use the
+`__Host-` prefix. All session cookies are HttpOnly and SameSite=Strict. Port-specific
+cookie names prevent collisions, **not isolation**: browsers share cookies across
+ports. Use distinct, dedicated HTTPS hostnames for separate instances and never
+share a hostname with an untrusted service.
+
 ## Architecture
 `sozostudio` contains **zero** game-specific classes, routes, presets, or hardcoded game tabs. Game-specific studios plug in via Java `ServiceLoader` implementing `sozo.sozostudio.plugin.SozoStudioPlugin` and `StudioSession`.
 

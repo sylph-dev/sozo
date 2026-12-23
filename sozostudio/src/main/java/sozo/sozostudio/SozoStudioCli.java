@@ -14,9 +14,10 @@ import sozo.sozostudio.SozoStudioServer.Config;
  */
 public final class SozoStudioCli {
   private static final String USAGE =
-      "Usage: sozostudio --project <dir> [--game <id|auto>] [--port 9998] [--host *]\n"
+      "Usage: sozostudio --project <dir> [--game <id|auto>] [--port 9998] [--host 127.0.0.1]\n"
           + "                  [--sylph-url http://127.0.0.1:9999 | none]\n"
           + "                  [--sylph-compare-url http://127.0.0.1:9997 | none]\n"
+          + "                  [--password <pwd>] [--public-origin https://host[:port]]\n"
           + "                  [--sylph-password <pwd>]\n"
           + "                  [--names <script_names.json>] [--rom <base_rom.sfc>]\n"
           + "                  [--kintsugi <dir>]\n"
@@ -25,7 +26,9 @@ public final class SozoStudioCli {
           + "  --project <dir>            Sozo mod project root\n"
           + "  --game <id>                Studio plugin id or 'auto' (default: auto)\n"
           + "  --port <port>              HTTP listen port (default: 9998; 0 for ephemeral)\n"
-          + "  --host <host>              Bind address (default: * for all interfaces; pass 127.0.0.1 for loopback)\n"
+          + "  --host <host>              Bind address (default: 127.0.0.1)\n"
+          + "  --password <pwd>           Incoming Studio login (prefer SOZO_STUDIO_PASSWORD)\n"
+          + "  --public-origin <origin>   Approved HTTPS origin; required with password off loopback\n"
           + "  --sylph-url <url>          Primary Sylph Web URL (A) for /api/sylph/* & /embed/sylph-a/* (default: http://127.0.0.1:9999; 'none' disables)\n"
           + "  --sylph-compare-url <url>  Optional Compare Sylph Web URL (B) for A/B Art-Style Comparator (/api/sylph-b/* & /embed/sylph-b/*)\n"
           + "  --sylph-password <pwd>     Password injected via X-Sylph-Password when proxying to Sylph A/B\n"
@@ -61,6 +64,8 @@ public final class SozoStudioCli {
     int port = SozoStudioServer.DEFAULT_PORT;
     String sylphUrl = SozoStudioServer.DEFAULT_SYLPH_URL;
     String sylphCompareUrl = null;
+    String password = System.getenv("SOZO_STUDIO_PASSWORD");
+    String publicOrigin = null;
     String sylphPassword = null;
     String gameId = (defaultGameId == null || defaultGameId.isBlank()) ? "auto" : defaultGameId;
 
@@ -86,6 +91,8 @@ public final class SozoStudioCli {
         }
         case "--sylph-url" -> sylphUrl = nextArg(args, ++i, a);
         case "--sylph-compare-url" -> sylphCompareUrl = nextArg(args, ++i, a);
+        case "--password" -> password = nextArg(args, ++i, a);
+        case "--public-origin" -> publicOrigin = nextArg(args, ++i, a);
         case "--sylph-password" -> sylphPassword = nextArg(args, ++i, a);
         case "-h", "--help", "help" -> {
           out.println(USAGE);
@@ -95,7 +102,7 @@ public final class SozoStudioCli {
           out.println("sozostudio " + SozoStudioServer.VERSION);
           return null;
         }
-        default -> throw new UsageException("Unknown option: " + a);
+        default -> throw new UsageException("Unknown option. See --help for supported flags.");
       }
     }
     if (projectDir == null) {
@@ -120,7 +127,9 @@ public final class SozoStudioCli {
           sylphUrl,
           gameId,
           sylphCompareUrl,
-          sylphPassword);
+          sylphPassword,
+          password,
+          publicOrigin);
     } catch (IllegalArgumentException e) {
       throw new UsageException(e.getMessage());
     }

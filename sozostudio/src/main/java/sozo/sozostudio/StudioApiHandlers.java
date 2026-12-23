@@ -118,7 +118,10 @@ public final class StudioApiHandlers {
   private final String sylphPassword;
   private final HttpClient httpClient;
 
-  StudioApiHandlers(CoreStudioHost host) {
+  private final StudioAuth auth;
+
+  StudioApiHandlers(CoreStudioHost host, StudioAuth auth) {
+    this.auth = auth;
     this.host = Objects.requireNonNull(host, "host");
     this.ideFallback = new CoreIdeResourceProvider(host.config());
     this.research = new ResearchApi(host.config(), this::callResearchTool);
@@ -868,11 +871,12 @@ public final class StudioApiHandlers {
             resp.headers().firstValue("Content-Type").orElse("text/event-stream; charset=utf-8");
         exchange.getResponseHeaders().set("Content-Type", ct);
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.getResponseHeaders().set("X-Accel-Buffering", "no");
         exchange.sendResponseHeaders(resp.statusCode(), 0);
         try (InputStream in = resp.body(); OutputStream out = exchange.getResponseBody()) {
           byte[] buf = new byte[4096];
           int n;
-          while ((n = in.read(buf)) >= 0) {
+          while ((n = in.read(buf)) >= 0 && auth.authenticated(exchange)) {
             out.write(buf, 0, n);
             out.flush();
           }

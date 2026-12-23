@@ -24,8 +24,8 @@ import sozo.sozostudio.plugin.SozoStudioPlugin;
  */
 public final class SozoStudioServer implements AutoCloseable {
   public static final String VERSION = "0.2.0-SNAPSHOT";
-  /** Wildcard dual-stack bind. */
-  public static final String DEFAULT_HOST = "*";
+  /** Local only unless explicitly configured. */
+  public static final String DEFAULT_HOST = "127.0.0.1";
   public static final int DEFAULT_PORT = 9998;
   public static final String DEFAULT_SYLPH_URL = "http://127.0.0.1:9999";
 
@@ -51,6 +51,7 @@ public final class SozoStudioServer implements AutoCloseable {
   private final Config config;
   private final CoreStudioHost host;
   private final StudioApiHandlers api;
+  private final StudioAuth auth;
   private final HttpServer server;
   private final ExecutorService executor;
   private volatile boolean started;
@@ -71,7 +72,23 @@ public final class SozoStudioServer implements AutoCloseable {
       String sylphUrl,
       String gameId,
       String sylphCompareUrl,
-      String sylphPassword) {
+      String sylphPassword,
+      String password,
+      String publicOrigin) {
+
+    /** Backward-compatible local configuration without incoming authentication. */
+    public Config(
+        Path projectDir, Path kintsugiDir, Path mapsDir, Path spritesDir, Path modsDir,
+        Path buildDir, Path namesPath, Path baseRomPath, String host, int port,
+        String sylphUrl, String gameId, String sylphCompareUrl, String sylphPassword) {
+      this(projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir, namesPath,
+          baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, null, null);
+    }
+
+    @Override
+    public String toString() {
+      return "Config[host=" + host + ", port=" + port + ", authentication=" + (password != null) + "]";
+    }
 
     /** Backward-compatible 11-argument constructor (auto game detection, no compare URL). */
     public Config(
@@ -123,7 +140,21 @@ public final class SozoStudioServer implements AutoCloseable {
       sylphUrl = normalizeHttpUrl(sylphUrl, "sylphUrl");
       sylphCompareUrl = normalizeHttpUrl(sylphCompareUrl, "sylphCompareUrl");
       gameId = (gameId == null || gameId.isBlank()) ? "auto" : gameId.trim().toLowerCase(Locale.ROOT);
+      if (password != null && password.isBlank()) {
+        throw new IllegalArgumentException("Studio password cannot be blank");
+      }
+      if (publicOrigin != null) {
+        publicOrigin = StudioAuth.validateOrigin(publicOrigin);
+        if (password == null) throw new IllegalArgumentException("--public-origin requires --password");
+      }
       sylphPassword = (sylphPassword == null || sylphPassword.isEmpty()) ? null : sylphPassword;
+      if (sylphPassword != null) {
+        try {
+          java.net.http.HttpRequest.newBuilder().header("X-Sylph-Password", sylphPassword);
+        } catch (IllegalArgumentException e) {
+          throw new IllegalArgumentException("Invalid Sylph password header");
+        }
+      }
     }
 
     private static String normalizeHttpUrl(String raw, String field) {
@@ -134,9 +165,19 @@ public final class SozoStudioServer implements AutoCloseable {
       if (s.isEmpty() || "none".equalsIgnoreCase(s) || "off".equalsIgnoreCase(s)) {
         return null;
       }
+      java.net.URI uri;
+      try {
+        uri = java.net.URI.create(s);
+      } catch (IllegalArgumentException e) {
+        throw new IllegalArgumentException("Invalid " + field);
+      }
+      if (uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+          || uri.getRawFragment() != null) {
+        throw new IllegalArgumentException(field + " must be a base URL without credentials, query or fragment");
+      }
       String lower = s.toLowerCase(Locale.ROOT);
       if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
-        throw new IllegalArgumentException(field + " must start with http:// or https://: " + s);
+        throw new IllegalArgumentException(field + " must start with http:// or https://");
       }
       while (s.endsWith("/")) {
         s = s.substring(0, s.length() - 1);
@@ -149,52 +190,58 @@ public final class SozoStudioServer implements AutoCloseable {
           projectDir, null, null, null, null, null, null, null, DEFAULT_HOST, DEFAULT_PORT, null);
     }
 
+    public Config withPassword(String newPassword) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir, namesPath, baseRomPath,
+          host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, newPassword, publicOrigin);
+    }
+
     public Config withPort(int newPort) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, newPort, sylphUrl, gameId, sylphCompareUrl, sylphPassword);
+          namesPath, baseRomPath, host, newPort, sylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
     }
 
     public Config withSylphUrl(String newSylphUrl) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, newSylphUrl, gameId, sylphCompareUrl, sylphPassword);
+          namesPath, baseRomPath, host, port, newSylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
     }
 
     public Config withSylphCompareUrl(String newCompareUrl) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, sylphUrl, gameId, newCompareUrl, sylphPassword);
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, newCompareUrl, sylphPassword, password, publicOrigin);
     }
 
     public Config withSylphPassword(String newPassword) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, newPassword);
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, newPassword, password, publicOrigin);
     }
 
     public Config withGameId(String newGameId) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, sylphUrl, newGameId, sylphCompareUrl, sylphPassword);
+          namesPath, baseRomPath, host, port, sylphUrl, newGameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
     }
 
     public Config withNamesPath(Path newNamesPath) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          newNamesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword);
+          newNamesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
     }
 
     public Config withBaseRomPath(Path newBaseRomPath) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, newBaseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword);
+          namesPath, newBaseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
     }
 
     public Config withKintsugiDir(Path newKintsugiDir) {
       return new Config(
           projectDir, newKintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword);
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
     }
   }
 
@@ -204,12 +251,17 @@ public final class SozoStudioServer implements AutoCloseable {
 
   public SozoStudioServer(Config config, SozoStudioPlugin pluginOverride) throws IOException {
     this.config = Objects.requireNonNull(config, "config");
-    this.host = new CoreStudioHost(config, pluginOverride);
-    this.api = new StudioApiHandlers(host);
     InetSocketAddress bindAddr =
         isWildcardHost(config.host())
             ? new InetSocketAddress(config.port())
             : new InetSocketAddress(config.host(), config.port());
+    if (bindAddr.isUnresolved()) throw new IOException("Unable to resolve bind address");
+    if (!bindAddr.getAddress().isLoopbackAddress() && config.publicOrigin() == null) {
+      throw new IOException("Non-loopback Studio requires --password and --public-origin");
+    }
+    this.host = new CoreStudioHost(config, pluginOverride);
+    this.auth = new StudioAuth(config);
+    this.api = new StudioApiHandlers(host, auth);
     this.server = HttpServer.create(bindAddr, 0);
     AtomicInteger tid = new AtomicInteger(1);
     this.executor =
@@ -252,7 +304,9 @@ public final class SozoStudioServer implements AutoCloseable {
   }
 
   public String baseUrl() {
+    if (config.publicOrigin() != null) return config.publicOrigin();
     String displayHost = isWildcardHost(config.host()) ? "127.0.0.1" : config.host();
+    if (displayHost.contains(":") && !displayHost.startsWith("[")) displayHost = "[" + displayHost + "]";
     return "http://" + displayHost + ":" + port();
   }
 
@@ -266,6 +320,7 @@ public final class SozoStudioServer implements AutoCloseable {
 
   private void handleRoot(HttpExchange exchange) throws IOException {
     try {
+      if (!auth.allow(exchange)) return;
       String rawPath = exchange.getRequestURI().getRawPath();
       if (rawPath != null && (rawPath.equals("/api") || rawPath.startsWith("/api/"))) {
         api.handle(exchange);
@@ -372,6 +427,11 @@ public final class SozoStudioServer implements AutoCloseable {
         return;
       }
       bytes = is.readAllBytes();
+    }
+    if (config.password() != null && resourcePath.endsWith("/ide/index.html")) {
+      bytes = new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
+          .replace("<!-- Studio session -->", "<form method=post action=/logout><button class=ide-btn>Sign out</button></form>")
+          .getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
     StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(fileName), bytes);
   }
