@@ -3,6 +3,168 @@
 
 const suites = new Map();
 
+export const PLAY_FORWARDED_CODES = new Set([
+  "Space",
+  "Tab",
+  "Backspace",
+  "KeyE",
+  "KeyS",
+  "KeyD",
+  "KeyF",
+  "KeyI",
+  "KeyJ",
+  "KeyK",
+  "KeyL",
+  "KeyA",
+  "Semicolon",
+  "KeyV",
+  "KeyN",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+]);
+
+const PROTECTED_TARGET_SELECTOR =
+  'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="tree"], [role="tablist"], [role="dialog"], [role="listbox"]';
+const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+const PROTECTED_ROLES = new Set(["tree", "tablist", "dialog", "listbox"]);
+
+export function safeTargetOrigin(loc = globalThis.location) {
+  const origin = loc?.origin;
+  return typeof origin === "string" && origin.length > 0 && origin !== "null" ? origin : "*";
+}
+
+export function postSylphMessage(frame, message, targetOrigin = safeTargetOrigin()) {
+  try {
+    const win = frame?.contentWindow;
+    if (win && typeof win.postMessage === "function") {
+      win.postMessage(message, targetOrigin);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+export function buildSylphKeyMessage(code, down, repeat = false) {
+  if (code === "Tab") {
+    return { type: "sylph:key", code: "Tab", down: Boolean(down) };
+  }
+  return { type: "sylph:key", code, down: Boolean(down), repeat: Boolean(repeat) };
+}
+
+export function isEditableOrProtectedTarget(target) {
+  if (!target || typeof target !== "object") return false;
+  const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+  if (EDITABLE_TAGS.has(tag)) return true;
+  if (target.isContentEditable) return true;
+  const role =
+    typeof target.getAttribute === "function"
+      ? target.getAttribute("role")
+      : typeof target.role === "string"
+        ? target.role
+        : null;
+  if (role && PROTECTED_ROLES.has(role)) return true;
+  if (typeof target.closest === "function") {
+    try {
+      if (target.closest(PROTECTED_TARGET_SELECTOR)) return true;
+    } catch {}
+  }
+  return false;
+}
+
+export function attachPlayKeyForwarding({
+  root,
+  getFrame,
+  isClosed = () => false,
+  win = globalThis.window,
+  doc = globalThis.document,
+}) {
+  const heldCodes = new Set();
+  let detached = false;
+
+  const isActive = () => {
+    if (detached || isClosed() || !root?.isConnected || !getFrame?.()) return false;
+    const panel = typeof root.closest === "function" ? root.closest(".ide-ws-panel") : null;
+    if (panel && typeof panel.classList?.contains === "function" && !panel.classList.contains("active")) {
+      return false;
+    }
+    return true;
+  };
+
+  const release = () => {
+    heldCodes.clear();
+    const frame = getFrame?.();
+    if (frame) postSylphMessage(frame, { type: "sylph:release" });
+  };
+
+  const onKeyDown = (ev) => {
+    if (!ev || !isActive()) return;
+    if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const code = ev.code;
+    if (!PLAY_FORWARDED_CODES.has(code)) return;
+    if (isEditableOrProtectedTarget(ev.target)) return;
+    ev.preventDefault?.();
+    heldCodes.add(code);
+    postSylphMessage(getFrame(), buildSylphKeyMessage(code, true, ev.repeat));
+  };
+
+  const onKeyUp = (ev) => {
+    if (!ev || detached || isClosed()) return;
+    const code = ev.code;
+    if (!PLAY_FORWARDED_CODES.has(code)) return;
+    const wasHeld = heldCodes.delete(code);
+    if (wasHeld) {
+      const frame = getFrame?.();
+      if (frame) {
+        ev.preventDefault?.();
+        postSylphMessage(frame, buildSylphKeyMessage(code, false, ev.repeat));
+      }
+      return;
+    }
+    if (!isActive()) return;
+    if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (isEditableOrProtectedTarget(ev.target)) return;
+    ev.preventDefault?.();
+    postSylphMessage(getFrame(), buildSylphKeyMessage(code, false, ev.repeat));
+  };
+
+  const onBlur = () => {
+    if (detached || isClosed()) return;
+    release();
+  };
+
+  const onVisibilityChange = () => {
+    if (detached || isClosed()) return;
+    if (doc?.hidden || doc?.visibilityState === "hidden") {
+      release();
+    }
+  };
+
+  if (win && typeof win.addEventListener === "function") {
+    win.addEventListener("keydown", onKeyDown, true);
+    win.addEventListener("keyup", onKeyUp, true);
+    win.addEventListener("blur", onBlur);
+  }
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  return () => {
+    if (detached) return;
+    detached = true;
+    release();
+    if (win && typeof win.removeEventListener === "function") {
+      win.removeEventListener("keydown", onKeyDown, true);
+      win.removeEventListener("keyup", onKeyUp, true);
+      win.removeEventListener("blur", onBlur);
+    }
+    if (doc && typeof doc.removeEventListener === "function") {
+      doc.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  };
+}
+
 export async function runIsolatedReplay(post, slot, timeline, allowRomMismatch = false) {
   const args = {
     from_slot: slot,
@@ -52,24 +214,52 @@ export async function mountPlay(container, ctx) {
   const controls = add(root, "fieldset");
 
   let closed = false;
+  let frameA = null;
+  let detachKeyboard = null;
   const cleanup = () => {
+    if (closed) return;
     closed = true;
+    if (detachKeyboard) {
+      detachKeyboard();
+      detachKeyboard = null;
+    }
     root.remove();
   };
 
-  const button = (parent, label, action) => {
+  const focusFrameA = () => {
+    try {
+      if (frameA && typeof frameA.focus === "function") frameA.focus();
+    } catch {}
+    try {
+      if (frameA?.contentWindow && typeof frameA.contentWindow.focus === "function") {
+        frameA.contentWindow.focus();
+      }
+    } catch {}
+  };
+
+  const button = (parent, label, action, opts = {}) => {
     const b = add(parent, "button", label);
     b.type = "button";
     b.onclick = async () => {
       if (closed || controls.disabled) return;
       controls.disabled = true;
       message.textContent = label + "…";
+      let ok = false;
       try {
-        message.textContent = (await action()) || "Ready";
+        message.textContent = (await action(b)) || "Ready";
+        ok = true;
       } catch (e) {
         message.textContent = e.message;
       } finally {
         controls.disabled = false;
+        if (opts.blurAfter) {
+          try {
+            b.blur?.();
+          } catch {}
+        }
+        if (ok && opts.focusFrameAfter && !closed) {
+          focusFrameA();
+        }
       }
     };
     return b;
@@ -82,7 +272,7 @@ export async function mountPlay(container, ctx) {
     message.textContent = e.message;
     return cleanup;
   }
-  if (!root.isConnected) return cleanup;
+  if (closed || !root.isConnected) return cleanup;
 
   const a = Boolean(s.sylph_enabled);
   const b = Boolean(s.sylph_compare_enabled);
@@ -95,7 +285,6 @@ export async function mountPlay(container, ctx) {
   viewers.className = "ide-play-views";
   controls.before(viewers);
 
-  let frameA = null;
   function addView(id, title) {
     const pane = add(viewers, "section");
     add(pane, "h3", title);
@@ -106,6 +295,13 @@ export async function mountPlay(container, ctx) {
   }
   if (a) addView("a", "A · Primary");
   if (b) addView("b", "B · Compare (muted)");
+  if (frameA) {
+    detachKeyboard = attachPlayKeyForwarding({
+      root,
+      getFrame: () => frameA,
+      isClosed: () => closed,
+    });
+  }
   message.textContent = "Focus a player for live input. Targets run independently.";
 
   const syncFrameA = () => {
@@ -118,23 +314,38 @@ export async function mountPlay(container, ctx) {
 
   const playBar = add(controls, "div");
   if (a) {
-    button(playBar, "Resume A", async () => {
-      const r = await ctx.post("/embed/sylph-a/api/play/control", { running: true });
-      if (!r?.ok || !r.running) throw new Error(r?.error || "Resume not confirmed by Sylph");
-      syncFrameA();
-      return "Running A (frame " + (r.frame ?? "—") + ")";
-    });
-    button(playBar, "Pause A", async () => {
-      const r = await ctx.post("/embed/sylph-a/api/play/control", { running: false, p1_mask: 0 });
-      if (!r?.ok || r.running) throw new Error(r?.error || "Pause not confirmed by Sylph");
-      syncFrameA();
-      return "Paused A (frame " + (r.frame ?? "—") + ")";
-    });
-    button(playBar, "Step 1f", async () => {
-      const r = await ctx.post("/api/sylph/tool", { tool: "sylph_step", args: { frames: 1 } });
-      syncFrameA();
-      return "Stepped 1 frame on A (frame " + (r?.result?.frame ?? "—") + ")";
-    });
+    button(
+      playBar,
+      "Resume A",
+      async () => {
+        const r = await ctx.post("/embed/sylph-a/api/play/control", { running: true });
+        if (!r?.ok || !r.running) throw new Error(r?.error || "Resume not confirmed by Sylph");
+        syncFrameA();
+        return "Running A (frame " + (r.frame ?? "—") + ")";
+      },
+      { blurAfter: true, focusFrameAfter: true }
+    );
+    button(
+      playBar,
+      "Pause A",
+      async () => {
+        const r = await ctx.post("/embed/sylph-a/api/play/control", { running: false, p1_mask: 0 });
+        if (!r?.ok || r.running) throw new Error(r?.error || "Pause not confirmed by Sylph");
+        syncFrameA();
+        return "Paused A (frame " + (r.frame ?? "—") + ")";
+      },
+      { blurAfter: true }
+    );
+    button(
+      playBar,
+      "Step 1f",
+      async () => {
+        const r = await ctx.post("/api/sylph/tool", { tool: "sylph_step", args: { frames: 1 } });
+        syncFrameA();
+        return "Stepped 1 frame on A (frame " + (r?.result?.frame ?? "—") + ")";
+      },
+      { blurAfter: true }
+    );
   }
 
   if (s.pack_reload_enabled) {
@@ -151,6 +362,15 @@ export async function mountPlay(container, ctx) {
     });
   } else {
     add(controls, "p", "Workspace hot reload is not advertised by this provider.");
+  }
+
+  if (a) {
+    const hints = add(
+      playBar,
+      "span",
+      "Space: Play/Pause · Hold Tab: 2× Fast-Forward · Backspace: Rewind · ESDF/Arrows + IJKL/A/;/V/N: Pad"
+    );
+    hints.className = "ide-play-shortcuts";
   }
 
   if (!a || !s.safe_sylph_tools?.includes("sylph_state")) {

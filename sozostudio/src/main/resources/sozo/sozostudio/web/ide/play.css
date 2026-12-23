@@ -50,6 +50,12 @@
   color: var(--muted);
   font-size: 12px;
 }
+.ide-play .ide-play-shortcuts {
+  color: var(--muted);
+  font-size: 12px;
+  align-self: center;
+  margin-inline-start: auto;
+}
 .ide-play label {
   display: grid;
   gap: 0.25rem;

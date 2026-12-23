@@ -2,7 +2,7 @@
 // tabs with dirty guards, navigation history, help popovers, generic Palette Lab & A/B Compare.
 
 import { mountEditor } from "./editor.js";
-import { mountPlay } from "./play.js";
+import { mountPlay, PLAY_FORWARDED_CODES, buildSylphKeyMessage, postSylphMessage } from "./play.js";
 import { mountAssist } from "./assist.js";
 
 const $ = (id) => document.getElementById(id);
@@ -50,6 +50,7 @@ const state = {
   cmpWipePct: 50,
   cmpFlipB: false,
   cmpMounted: false,
+  cmpRelease: null,
 };
 
 function esc(s) {
@@ -245,6 +246,13 @@ function switchWorkspaceView(view, researchId = null) {
   if (state.researchCleanup) {
     state.researchCleanup();
     state.researchCleanup = null;
+  }
+  if (view !== "play" && state.playCleanup) {
+    try { state.playCleanup(); } catch {}
+    state.playCleanup = null;
+  }
+  if (view !== "compare" && state.cmpRelease) {
+    try { state.cmpRelease(); } catch {}
   }
   const epoch = ++state.workspaceEpoch;
   const current = () => state.workspaceEpoch === epoch;
@@ -1016,6 +1024,57 @@ function mountGenericAbCompare(container) {
   container.querySelector("#ide-ab-reload").addEventListener("click", () =>
     apiPost("/api/pack-and-reload", { target: "b" }).then(() => notify("Packed & hot-reloaded B", "ok")).catch((e) => notify(e.message, "danger"))
   );
+
+  const stage = container.querySelector(".ide-ab-stage");
+  const frameA = s.sylph_enabled ? container.querySelector("#ide-ab-fa") : null;
+  const frameB = s.sylph_compare_enabled ? container.querySelector("#ide-ab-fb") : null;
+  const heldAbCodes = new Set();
+  const broadcastAb = (msg) => {
+    if (frameA) postSylphMessage(frameA, msg);
+    if (frameB) postSylphMessage(frameB, msg);
+  };
+  const releaseAb = () => {
+    heldAbCodes.clear();
+    broadcastAb({ type: "sylph:release" });
+  };
+  state.cmpRelease = releaseAb;
+  if (stage && typeof stage.addEventListener === "function") {
+    stage.addEventListener("keydown", (ev) => {
+      if (!ev || ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const code = ev.code;
+      if (code === "Tab" && state.cmpMode === "flip") {
+        ev.preventDefault?.();
+        if (!ev.repeat) {
+          state.cmpFlipB = !state.cmpFlipB;
+          applyAb();
+        }
+        return;
+      }
+      if (!PLAY_FORWARDED_CODES.has(code)) return;
+      ev.preventDefault?.();
+      heldAbCodes.add(code);
+      broadcastAb(buildSylphKeyMessage(code, true, ev.repeat));
+    });
+    stage.addEventListener("keyup", (ev) => {
+      if (!ev) return;
+      const code = ev.code;
+      if (code === "Tab" && state.cmpMode === "flip") {
+        ev.preventDefault?.();
+        if (heldAbCodes.delete("Tab")) {
+          broadcastAb(buildSylphKeyMessage("Tab", false));
+        }
+        return;
+      }
+      if (!PLAY_FORWARDED_CODES.has(code)) return;
+      const wasHeld = heldAbCodes.delete(code);
+      if (!wasHeld && (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey)) return;
+      ev.preventDefault?.();
+      broadcastAb(buildSylphKeyMessage(code, false, ev.repeat));
+    });
+    stage.addEventListener("blur", () => {
+      releaseAb();
+    });
+  }
   applyAb();
 }
 
@@ -1165,7 +1224,7 @@ function bindEvents() {
   $("btn-help-popover").addEventListener("click", () =>
     showHelpPopover(
       "Keyboard Shortcuts",
-      "Ctrl+P / Ctrl+K : Quick open\nCtrl+Shift+P : Commands\nCtrl+Shift+F : Project search\nF12 / Shift+F12 : Definition / references\nResize panels: focus a divider and use arrows, Home, End or Enter to reset.\nAlt+Left / Alt+Right : History Back / Forward\nCtrl+B : Toggle Explorer\nExplorer Arrows + Enter : Navigate & open folders/items\nTab (in A/B Compare) : Flip A / B"
+      "Ctrl+P / Ctrl+K : Quick open\nCtrl+Shift+P : Commands\nCtrl+Shift+F : Project search\nF12 / Shift+F12 : Definition / references\nResize panels: focus a divider and use arrows, Home, End or Enter to reset.\nAlt+Left / Alt+Right : History Back / Forward\nCtrl+B : Toggle Explorer\nExplorer Arrows + Enter : Navigate & open folders/items\nPlay Mode — Space : Play / Pause\nPlay Mode — Hold Tab : 2× Fast-Forward\nPlay Mode — Backspace : Rewind\nPlay Mode — ESDF / Arrows + IJKL / A / ; / V / N : SNES Pad\nTab (in A/B Compare) : Flip A / B (or Hold Tab 2× Fast-Forward in Split/Side)"
     )
   );
   $("btn-res-help").addEventListener("click", () => {
