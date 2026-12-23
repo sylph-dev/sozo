@@ -12,6 +12,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -27,6 +28,7 @@ import java.util.Set;
 import sozo.kintsugi.json.JsonArray;
 import sozo.kintsugi.json.JsonCanonical;
 import sozo.kintsugi.json.JsonException;
+import sozo.kintsugi.json.JsonNull;
 import sozo.kintsugi.json.JsonObject;
 import sozo.kintsugi.json.JsonParser;
 import sozo.kintsugi.json.JsonString;
@@ -95,6 +97,11 @@ public final class StudioApiHandlers {
 
   private static final Set<String> SAFE_SYLPH_STATE_OPS =
       Set.of("list", "save", "load", "delete", "info");
+  private static final Set<String> SAFE_RELOAD_MODES =
+      Set.of("keep_state", "load_state", "cold_boot");
+  private static final Set<String> SAFE_SWAP_SOURCES =
+      Set.of("current", "base", "packed");
+  private static final int MAX_ROM_NAME_LENGTH = 128;
   private static final Set<String> SAFE_SYLPH_SIM_ARGS =
       Set.of(
           "from_slot",
@@ -119,6 +126,7 @@ public final class StudioApiHandlers {
   private final HttpClient httpClient;
 
   private final StudioAuth auth;
+  private volatile Path lastPackedRom;
 
   StudioApiHandlers(CoreStudioHost host, StudioAuth auth) {
     this.auth = auth;
@@ -166,6 +174,9 @@ public final class StudioApiHandlers {
       dispatch(exchange, method, rawPath, segs);
     } catch (MethodHandledException ignored) {
       // 405 response already sent
+    } catch (PayloadTooLargeException e) {
+      exchange.getResponseHeaders().set("Connection", "close");
+      sendError(exchange, 413, e.getMessage());
     } catch (BadRequestException e) {
       sendError(exchange, 400, e.getMessage());
     } catch (IllegalArgumentException | JsonException e) {
@@ -260,6 +271,11 @@ public final class StudioApiHandlers {
           handleSylphSyncAb(exchange);
           return;
         }
+        if (segs.length == 4 && "rom".equals(segs[2]) && "swap".equals(segs[3])) {
+          requireMethod(exchange, method, "POST");
+          handleSylphRomSwap(exchange, sylphBaseUrl);
+          return;
+        }
       }
       case "sylph-b" -> {
         if (segs.length == 3 && "tool".equals(segs[2])) {
@@ -275,6 +291,11 @@ public final class StudioApiHandlers {
         if (segs.length == 3 && "frame.png".equals(segs[2])) {
           requireMethod(exchange, method, "GET");
           handleSylphFrame(exchange, sylphCompareBaseUrl);
+          return;
+        }
+        if (segs.length == 4 && "rom".equals(segs[2]) && "swap".equals(segs[3])) {
+          requireMethod(exchange, method, "POST");
+          handleSylphRomSwap(exchange, sylphCompareBaseUrl);
           return;
         }
       }
@@ -558,30 +579,45 @@ public final class StudioApiHandlers {
 
   private void handlePackAndReload(HttpExchange exchange) throws IOException {
     JsonObject body = parseOptionalJsonBody(exchange);
+    String mode = validateReloadMode(body);
+    String slot = validateReloadSlot(mode, body != null ? body.getOptionalString("slot") : null);
+    boolean allowRomMismatch =
+        body == null || body.getOptionalBool("allow_rom_mismatch", true);
+
     Optional<PackOutcomeSummary> packed = host.session().packRom(body);
     if (packed.isEmpty()) {
       sendError(exchange, 501, "Active studio plugin does not implement ROM packing");
       return;
     }
     PackOutcomeSummary pr = packed.get();
-    String outRomPath = pr.outputRom().toAbsolutePath().normalize().toString();
+    Path normalizedOut = pr.outputRom().toAbsolutePath().normalize();
+    lastPackedRom = normalizedOut;
+    String outRomPath = normalizedOut.toString();
     String targetSel = body != null ? body.getOptionalString("target") : null;
 
     String baseUrl = resolveTargetSylphUrl(targetSel);
     boolean reloaded = false;
     int reloadStatus = 0;
     String reloadError = null;
+    String reloadedRomName = null;
+    String reloadedMode = mode;
+    String loadedSlot = null;
+    Long reloadedFrame = null;
+    String stateHash = null;
     if (baseUrl != null && httpClient != null) {
+      JsonObject.Builder reloadArgs =
+          JsonObject.builder()
+              .put("allow_rom_mismatch", allowRomMismatch)
+              .put("keep_state", "keep_state".equals(mode))
+              .put("mode", mode)
+              .put("path", outRomPath);
+      if ("load_state".equals(mode)) {
+        reloadArgs.put("slot", slot);
+      }
       JsonObject reloadReq =
           JsonObject.builder()
               .put("tool", "sylph_reload_rom")
-              .put(
-                  "args",
-                  JsonObject.builder()
-                      .put("allow_rom_mismatch", true)
-                      .put("keep_state", true)
-                      .put("path", outRomPath)
-                      .build())
+              .put("args", reloadArgs.build())
               .build();
       try {
         HttpResponse<byte[]> resp =
@@ -597,6 +633,19 @@ public final class StudioApiHandlers {
             if (reloadError == null) {
               reloadError = respText;
             }
+          } else {
+            JsonObject resObj = respJson.getOptionalObject("result");
+            JsonObject meta = resObj != null ? resObj : respJson;
+            reloadedRomName = meta.getOptionalString("rom_name");
+            String returnedMode = meta.getOptionalString("mode");
+            if (returnedMode != null && !returnedMode.isBlank()) {
+              reloadedMode = returnedMode;
+            }
+            loadedSlot = meta.getOptionalString("loaded_slot");
+            if (meta.containsKey("frame") && !(meta.get("frame") instanceof JsonNull)) {
+              reloadedFrame = meta.getLong("frame");
+            }
+            stateHash = meta.getOptionalString("state_hash");
           }
         } catch (JsonException ignored) {
           // Non-JSON response falls back to HTTP status
@@ -610,13 +659,12 @@ public final class StudioApiHandlers {
       }
     }
 
-    sendJson(
-        exchange,
-        200,
+    JsonObject.Builder out =
         JsonObject.builder()
             .put("checksum_hex", String.format(Locale.ROOT, "0x%04X", pr.checksum() & 0xFFFF))
             .put("checksum_valid", pr.checksumValid())
             .put("elapsed_ms", pr.elapsedMs())
+            .put("mode", reloadedMode)
             .put("ok", true)
             .put("output_rom", outRomPath)
             .put("reload_error", nullableString(reloadError))
@@ -624,8 +672,264 @@ public final class StudioApiHandlers {
             .put("reloaded", reloaded)
             .put("sha256", pr.sha256())
             .put("size_bytes", pr.sizeBytes())
-            .put("target_url", nullableString(baseUrl))
-            .build());
+            .put("target_url", nullableString(baseUrl));
+    if (reloadedRomName != null) {
+      out.put("rom_name", reloadedRomName);
+    }
+    if (loadedSlot != null) {
+      out.put("loaded_slot", loadedSlot);
+    }
+    if (reloadedFrame != null) {
+      out.put("frame", reloadedFrame);
+    }
+    if (stateHash != null) {
+      out.put("state_hash", stateHash);
+    }
+    sendJson(exchange, 200, out.build());
+  }
+
+  private void handleSylphRomSwap(HttpExchange exchange, String targetBaseUrl) throws IOException {
+    if (targetBaseUrl == null || httpClient == null) {
+      sendError(exchange, 503, "Sylph Web proxy is disabled for this target");
+      return;
+    }
+    String rawCt = exchange.getRequestHeaders().getFirst("Content-Type");
+    String mediaType =
+        rawCt == null ? "" : rawCt.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+    if ("application/json".equals(mediaType)) {
+      handleSylphRomSwapJson(exchange, targetBaseUrl);
+      return;
+    }
+    if ("application/octet-stream".equals(mediaType)) {
+      handleSylphRomSwapBinary(exchange, targetBaseUrl);
+      return;
+    }
+    sendError(
+        exchange,
+        415,
+        "Unsupported Content-Type: expected application/json or application/octet-stream");
+  }
+
+  private void handleSylphRomSwapJson(HttpExchange exchange, String targetBaseUrl)
+      throws IOException {
+    JsonObject body = parseOptionalJsonBody(exchange);
+    if (body == null) {
+      body = JsonObject.empty();
+    }
+    if (body.containsKey("path") || body.containsKey("file")) {
+      throw new BadRequestException(
+          "Client-supplied path is disallowed; use source (current, base, or packed)");
+    }
+    String rawSource = body.getOptionalString("source");
+    String source =
+        (rawSource == null) ? "current" : rawSource.trim().toLowerCase(Locale.ROOT);
+    if (!SAFE_SWAP_SOURCES.contains(source)) {
+      throw new BadRequestException(
+          "Invalid ROM source: " + rawSource + " (expected current, base, or packed)");
+    }
+    String mode = validateReloadMode(body);
+    String slot = validateReloadSlot(mode, body.getOptionalString("slot"));
+    boolean allowRomMismatch = body.getOptionalBool("allow_rom_mismatch", true);
+
+    Path resolvedPath = null;
+    if ("base".equals(source)) {
+      Path baseRom = host.config().baseRomPath();
+      if (baseRom == null || !Files.isRegularFile(baseRom)) {
+        throw new BadRequestException("Base ROM path is not configured or does not exist");
+      }
+      resolvedPath = baseRom.toAbsolutePath().normalize();
+    } else if ("packed".equals(source)) {
+      Path packed = lastPackedRom;
+      if (packed == null) {
+        packed = host.session().lastPackedRom().map(p -> p.toAbsolutePath().normalize()).orElse(null);
+      }
+      if (packed == null || !Files.isRegularFile(packed)) {
+        throw new BadRequestException("No packed ROM is available; run Pack & Reload first");
+      }
+      resolvedPath = packed;
+    }
+
+    JsonObject.Builder fwd =
+        JsonObject.builder()
+            .put("allow_rom_mismatch", allowRomMismatch)
+            .put("mode", mode);
+    if (resolvedPath != null) {
+      fwd.put("path", resolvedPath.toString());
+    }
+    if ("load_state".equals(mode)) {
+      fwd.put("slot", slot);
+    }
+
+    try {
+      HttpResponse<byte[]> resp =
+          sendSylphPost(targetBaseUrl, "/api/rom/swap", JsonCanonical.formatCompactBytes(fwd.build()));
+      String ct =
+          resp.headers().firstValue("Content-Type").orElse("application/json; charset=utf-8");
+      sendBytes(exchange, resp.statusCode(), ct, resp.body());
+    } catch (IOException e) {
+      sendError(
+          exchange, 502, "Failed to reach Sylph Web at " + targetBaseUrl + ": " + e.getMessage());
+    }
+  }
+
+  private void handleSylphRomSwapBinary(HttpExchange exchange, String targetBaseUrl)
+      throws IOException {
+    // Reject declared oversized bodies before allocating or parsing.
+    byte[] rawRom = readBodyBytesBounded(exchange, MAX_ROM_UPLOAD_BYTES);
+    String romName = sanitizeRomUploadName(exchange.getRequestHeaders().getFirst("X-Sylph-Rom-Name"));
+    String rawModeHeader = exchange.getRequestHeaders().getFirst("X-Sylph-Reload-Mode");
+    String mode = validateReloadModeHeader(rawModeHeader);
+    String slot = validateReloadSlot(mode, exchange.getRequestHeaders().getFirst("X-Sylph-Slot"));
+    boolean allowRomMismatch =
+        parseBooleanHeader(
+            "X-Sylph-Allow-Rom-Mismatch",
+            exchange.getRequestHeaders().getFirst("X-Sylph-Allow-Rom-Mismatch"),
+            true);
+    if (rawRom.length == 0) {
+      throw new BadRequestException("Empty ROM upload body");
+    }
+
+    HttpRequest.Builder rb =
+        HttpRequest.newBuilder(URI.create(targetBaseUrl + "/api/rom/swap"))
+            .timeout(SYLPH_REQUEST_TIMEOUT)
+            .header("Content-Type", "application/octet-stream")
+            .header("X-Sylph-Rom-Name", romName)
+            .header("X-Sylph-Reload-Mode", mode)
+            .header("X-Sylph-Allow-Rom-Mismatch", Boolean.toString(allowRomMismatch))
+            .POST(HttpRequest.BodyPublishers.ofByteArray(rawRom));
+    if ("load_state".equals(mode)) {
+      rb.header("X-Sylph-Slot", slot);
+    }
+    if (sylphPassword != null) {
+      rb.header("X-Sylph-Password", sylphPassword);
+    }
+    try {
+      HttpResponse<byte[]> resp =
+          httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
+      String ct =
+          resp.headers().firstValue("Content-Type").orElse("application/json; charset=utf-8");
+      sendBytes(exchange, resp.statusCode(), ct, resp.body());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      sendError(exchange, 502, "Sylph Web request interrupted");
+    } catch (IOException e) {
+      sendError(
+          exchange, 502, "Failed to reach Sylph Web at " + targetBaseUrl + ": " + e.getMessage());
+    }
+  }
+
+  private static String validateReloadMode(JsonObject body) {
+    if (body == null || !body.containsKey("mode") || body.get("mode") instanceof JsonNull) {
+      return "keep_state";
+    }
+    String rawMode = body.getOptionalString("mode");
+    return validateReloadModeValue(rawMode);
+  }
+
+  private static String validateReloadModeHeader(String rawHeader) {
+    if (rawHeader == null) {
+      return "keep_state";
+    }
+    return validateReloadModeValue(rawHeader);
+  }
+
+  private static String validateReloadModeValue(String rawMode) {
+    if (rawMode == null || rawMode.isBlank()) {
+      throw new BadRequestException(
+          "Invalid reload mode (expected keep_state, load_state, or cold_boot)");
+    }
+    String norm = rawMode.trim().toLowerCase(Locale.ROOT);
+    if (!SAFE_RELOAD_MODES.contains(norm)) {
+      throw new BadRequestException(
+          "Invalid reload mode: " + rawMode + " (expected keep_state, load_state, or cold_boot)");
+    }
+    return norm;
+  }
+
+  private static String validateReloadSlot(String mode, String rawSlot) {
+    if ("load_state".equals(mode)) {
+      if (rawSlot == null || rawSlot.isBlank()) {
+        throw new BadRequestException("Missing required slot for load_state mode");
+      }
+      String trimmed = rawSlot.trim();
+      if (!isSafeSegment(trimmed)) {
+        throw new BadRequestException(
+            "Invalid named state slot (must be safe identifier without path separators): "
+                + rawSlot);
+      }
+      return trimmed;
+    }
+    if (rawSlot != null && !rawSlot.isEmpty()) {
+      String trimmed = rawSlot.trim();
+      if (!trimmed.isEmpty() && !isSafeSegment(trimmed)) {
+        throw new BadRequestException(
+            "Invalid named state slot (must be safe identifier without path separators): "
+                + rawSlot);
+      }
+      return trimmed.isEmpty() ? null : trimmed;
+    }
+    return null;
+  }
+
+  private static String sanitizeRomUploadName(String rawName) {
+    if (rawName == null) {
+      return "swapped.sfc";
+    }
+    String trimmed = rawName.trim();
+    if (trimmed.isEmpty() || trimmed.length() > MAX_ROM_NAME_LENGTH) {
+      throw new BadRequestException("Invalid X-Sylph-Rom-Name header");
+    }
+    for (int i = 0; i < trimmed.length(); i++) {
+      char c = trimmed.charAt(i);
+      if (c < 0x20 || c == 0x7F || c == '/' || c == '\\') {
+        throw new BadRequestException("Invalid X-Sylph-Rom-Name header");
+      }
+    }
+    if (trimmed.contains("..")) {
+      throw new BadRequestException("Invalid X-Sylph-Rom-Name header: path traversal disallowed");
+    }
+    String lower = trimmed.toLowerCase(Locale.ROOT);
+    if (!lower.endsWith(".sfc") && !lower.endsWith(".smc")) {
+      throw new BadRequestException("X-Sylph-Rom-Name must end with .sfc or .smc");
+    }
+    String stem = trimmed.substring(0, trimmed.length() - 4);
+    String ext = lower.substring(trimmed.length() - 4);
+    if (stem.isEmpty()) {
+      throw new BadRequestException("X-Sylph-Rom-Name must have a non-empty filename stem");
+    }
+    StringBuilder clean = new StringBuilder(stem.length() + 4);
+    for (int i = 0; i < stem.length(); i++) {
+      char c = stem.charAt(i);
+      if ((c >= 'A' && c <= 'Z')
+          || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9')
+          || c == '.'
+          || c == '_'
+          || c == '-') {
+        clean.append(c);
+      } else {
+        clean.append('_');
+      }
+    }
+    String result = clean.append(ext).toString();
+    if (result.contains("..") || !isSafeSegment(result)) {
+      throw new BadRequestException("Invalid X-Sylph-Rom-Name header");
+    }
+    return result;
+  }
+
+  private static boolean parseBooleanHeader(String headerName, String raw, boolean defaultValue) {
+    if (raw == null) {
+      return defaultValue;
+    }
+    String norm = raw.trim().toLowerCase(Locale.ROOT);
+    if ("true".equals(norm)) {
+      return true;
+    }
+    if ("false".equals(norm)) {
+      return false;
+    }
+    throw new BadRequestException("Invalid " + headerName + " header (expected true or false)");
   }
 
   // ------------------------------------------------------------------ sylph proxy & embed
@@ -802,19 +1106,43 @@ public final class StudioApiHandlers {
     }
     if ("sylph_reload_rom".equals(tool)) {
       if (args == null) {
-        return "Missing args for sylph_reload_rom";
+        return null;
       }
       String rawPath = args.getOptionalString("path");
-      if (rawPath == null || rawPath.isBlank()) {
-        return "Missing path for sylph_reload_rom";
+      if (rawPath != null && !rawPath.isBlank()) {
+        Path requested;
+        try {
+          requested = Path.of(rawPath).toAbsolutePath().normalize();
+        } catch (InvalidPathException e) {
+          return "Invalid path for sylph_reload_rom";
+        }
+        Path buildDir = host.config().buildDir().toAbsolutePath().normalize();
+        Path baseRom = host.config().baseRomPath();
+        boolean inBuild = requested.startsWith(buildDir);
+        boolean isBase = baseRom != null && requested.equals(baseRom.toAbsolutePath().normalize());
+        if (!inBuild && !isBase) {
+          return "sylph_reload_rom path must reside inside project build directory or match baseRomPath";
+        }
       }
-      Path requested = Path.of(rawPath).toAbsolutePath().normalize();
-      Path buildDir = host.config().buildDir().toAbsolutePath().normalize();
-      Path baseRom = host.config().baseRomPath();
-      boolean inBuild = requested.startsWith(buildDir);
-      boolean isBase = baseRom != null && requested.equals(baseRom.toAbsolutePath().normalize());
-      if (!inBuild && !isBase) {
-        return "sylph_reload_rom path must reside inside project build directory or match baseRomPath";
+      String mode = "keep_state";
+      if (args.containsKey("mode") && !(args.get("mode") instanceof JsonNull)) {
+        String rawMode = args.getOptionalString("mode");
+        if (rawMode == null || rawMode.isBlank()) {
+          return "Invalid sylph_reload_rom mode (expected keep_state, load_state, or cold_boot)";
+        }
+        String normMode = rawMode.trim().toLowerCase(Locale.ROOT);
+        if (!SAFE_RELOAD_MODES.contains(normMode)) {
+          return "Invalid sylph_reload_rom mode: " + rawMode;
+        }
+        mode = normMode;
+      }
+      String slot = args.getOptionalString("slot");
+      if ("load_state".equals(mode)) {
+        if (slot == null || slot.isBlank() || !isSafeSegment(slot.trim())) {
+          return "sylph_reload_rom mode 'load_state' requires a safe named slot";
+        }
+      } else if (slot != null && !slot.isEmpty() && !isSafeSegment(slot.trim())) {
+        return "Invalid named state slot for sylph_reload_rom: " + slot;
       }
       return null;
     }

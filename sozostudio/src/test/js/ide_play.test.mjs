@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   PLAY_FORWARDED_CODES,
+  MAX_ROM_UPLOAD_BYTES,
   buildSylphKeyMessage,
   isEditableOrProtectedTarget,
   safeTargetOrigin,
+  formatRomSwapStatus,
+  sanitizeRomHeaderName,
+  postRomBinarySwap,
   mountPlay,
 } from "../../main/resources/sozo/sozostudio/web/ide/play.js";
 
@@ -648,6 +652,17 @@ test("shell.js cleans up Play on view switch, updates Help popover, and forwards
         }
         return this.abModeButtons;
       }
+      if (sel === "[data-ab-input]") {
+        if (!this.abInputButtons) {
+          this.abInputButtons = ["both", "a", "b"].map((t) => {
+            const b = new ShellEl(`ab-in-${t}`, "BUTTON");
+            b.dataset.abInput = t;
+            if (t === "both") b.classList.add("active");
+            return b;
+          });
+        }
+        return this.abInputButtons;
+      }
       return [];
     }
     findAll(pred, acc = []) {
@@ -794,5 +809,446 @@ test("shell.js cleans up Play on view switch, updates Help popover, and forwards
   stage.dispatch("blur", {});
   assert.deepEqual(frameA.posted.at(-1).msg, { type: "sylph:release" });
   assert.deepEqual(frameB.posted.at(-1).msg, { type: "sylph:release" });
+});
+
+test("mountPlay ROM reload/swap modes, load_state validation, pack-and-reload, and binary upload", async (t) => {
+  const { container } = setupPlayEnv(t);
+  const prevFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    return Response.json({
+      ok: true,
+      rom_name: opts.headers["X-Sylph-Rom-Name"],
+      mode: opts.headers["X-Sylph-Reload-Mode"],
+      loaded_slot: opts.headers["X-Sylph-Slot"],
+      frame: 99,
+    });
+  };
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+  });
+
+  let slotsList = [
+    { slot: "cp_1", frame: 10 },
+    { slot: "cp_2", frame: 50 },
+  ];
+  let listCount = 0;
+  const postCalls = [];
+  const ctx = {
+    get: async () => ({
+      sylph_enabled: true,
+      sylph_compare_enabled: true,
+      pack_reload_enabled: true,
+      safe_sylph_tools: ["sylph_state", "sylph_reload_rom"],
+    }),
+    post: async (url, body) => {
+      postCalls.push({ url, body });
+      if (body?.tool === "sylph_state" && body?.args?.op === "list") {
+        listCount++;
+        return { ok: true, result: { slots: slotsList } };
+      }
+      if (url === "/api/sylph/rom/swap" || url === "/api/sylph-b/rom/swap") {
+        return {
+          ok: true,
+          rom_name: url.includes("sylph-b") ? "rom_b.sfc" : "rom_a.sfc",
+          mode: body.mode,
+          loaded_slot: body.slot,
+          frame: body.mode === "cold_boot" ? 0 : 120,
+        };
+      }
+      if (url === "/api/pack-and-reload") {
+        return {
+          ok: true,
+          reloaded: true,
+          rom_name: "packed.sfc",
+          mode: body.mode,
+          loaded_slot: body.slot,
+          frame: 321,
+        };
+      }
+      return { ok: true };
+    },
+  };
+
+  const cleanup = await mountPlay(container, ctx);
+  const frames = container.findAll((el) => el.tagName === "IFRAME");
+  assert.equal(frames.length, 2);
+  const [frameA, frameB] = frames;
+  const output = container.findAll((el) => el.tagName === "OUTPUT")[0];
+  const byRole = (role) => container.findAll((el) => el.getAttribute("data-role") === role)[0];
+
+  const targetSel = byRole("rom-target");
+  const modeSel = byRole("rom-mode");
+  const romMismatch = byRole("rom-allow-mismatch");
+  const replayMismatch = byRole("replay-allow-mismatch");
+  const slotSel = byRole("checkpoint-slot-select");
+  const reloadBtn = byRole("rom-reload-btn");
+  const packBtn = byRole("rom-pack-reload-btn");
+  const swapBtn = byRole("rom-swap-btn");
+  const fileInput = byRole("rom-file-input");
+
+  // Independent checkboxes: ROM mismatch defaults true, replay mismatch defaults false
+  assert.equal(romMismatch.checked, true);
+  assert.equal(replayMismatch.checked, false);
+  romMismatch.checked = false;
+  assert.equal(replayMismatch.checked, false);
+  romMismatch.checked = true;
+
+  // 1) Reload ROM on A in keep_state
+  const initialListCount = listCount;
+  await reloadBtn.onclick();
+  assert.deepEqual(postCalls.at(-2), {
+    url: "/api/sylph/rom/swap",
+    body: { source: "current", mode: "keep_state", allow_rom_mismatch: true },
+  });
+  assert.equal(frameA.contentWindow.synced, 1);
+  assert.equal(listCount, initialListCount + 1);
+  assert.equal(output.textContent, "Reloaded rom_a.sfc · keep_state · frame 120");
+
+  // 2) Reload ROM on B in cold_boot
+  targetSel.value = "b";
+  modeSel.value = "cold_boot";
+  romMismatch.checked = false;
+  await reloadBtn.onclick();
+  assert.deepEqual(postCalls.at(-1), {
+    url: "/api/sylph-b/rom/swap",
+    body: { source: "current", mode: "cold_boot", allow_rom_mismatch: false },
+  });
+  assert.equal(frameB.contentWindow.synced, 1);
+  assert.equal(output.textContent, "Reloaded rom_b.sfc · cold_boot · frame 0");
+
+  // 3) load_state validation when no slot selected
+  targetSel.value = "a";
+  modeSel.value = "load_state";
+  slotSel.value = "";
+  const callsBeforeInvalid = postCalls.length;
+  await reloadBtn.onclick();
+  assert.equal(postCalls.length, callsBeforeInvalid);
+  assert.match(output.textContent, /Select a checkpoint slot/);
+
+  // Also Pack & Reload refuses load_state without slot
+  await packBtn.onclick();
+  assert.equal(postCalls.length, callsBeforeInvalid);
+  assert.match(output.textContent, /Select a checkpoint slot/);
+
+  // 4) Pack & Reload in load_state with selected slot
+  slotSel.value = "cp_2";
+  romMismatch.checked = true;
+  await packBtn.onclick();
+  const packCall = postCalls.find((c) => c.url === "/api/pack-and-reload");
+  assert.deepEqual(packCall.body, {
+    target: "a",
+    expand_4m: false,
+    mode: "load_state",
+    slot: "cp_2",
+    allow_rom_mismatch: true,
+  });
+  assert.equal(frameA.contentWindow.synced, 2);
+  assert.equal(output.textContent, "Reloaded packed.sfc · load_state · frame 321 · slot cp_2 (paused)");
+
+  // 5) Binary upload swap via file input sends headers, resets input.value, syncs iframe, refreshes checkpoints
+  let clicked = 0;
+  fileInput.click = () => clicked++;
+  swapBtn.onclick();
+  assert.equal(clicked, 1);
+  fileInput.value = "C:\\fake\\swap_b.sfc";
+  fileInput.files = [
+    {
+      name: "swap_b.sfc",
+      size: 4,
+      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+    },
+  ];
+  await fileInput.onchange();
+  assert.equal(fileInput.value, "");
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, "/api/sylph/rom/swap");
+  assert.equal(fetchCalls[0].opts.cache, "no-store");
+  assert.deepEqual(fetchCalls[0].opts.headers, {
+    "Content-Type": "application/octet-stream",
+    "X-Sylph-Rom-Name": "swap_b.sfc",
+    "X-Sylph-Reload-Mode": "load_state",
+    "X-Sylph-Allow-Rom-Mismatch": "true",
+    "X-Sylph-Slot": "cp_2",
+  });
+  assert.equal(frameA.contentWindow.synced, 3);
+  assert.equal(output.textContent, "Reloaded swap_b.sfc · load_state · frame 99 · slot cp_2 (paused)");
+
+  // 6) Client-side guards & ASCII header sanitization on postRomBinarySwap
+  assert.equal(sanitizeRomHeaderName("テストROM.sfc"), "___ROM.sfc");
+  assert.equal(sanitizeRomHeaderName("テスト.smc"), "swapped.smc");
+  assert.equal(sanitizeRomHeaderName("...sfc"), "swapped.sfc");
+  assert.equal(sanitizeRomHeaderName("bad.txt"), null);
+  await postRomBinarySwap(
+    "a",
+    { name: "テスト.sfc", size: 4, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer },
+    { mode: "keep_state" }
+  );
+  assert.equal(fetchCalls.at(-1).opts.cache, "no-store");
+  assert.equal(fetchCalls.at(-1).opts.headers["X-Sylph-Rom-Name"], "swapped.sfc");
+
+  await assert.rejects(
+    postRomBinarySwap("a", { name: "notes.txt", size: 4, arrayBuffer: async () => new Uint8Array([1]).buffer }),
+    /\.sfc or \.smc/
+  );
+  await assert.rejects(
+    postRomBinarySwap("a", {
+      name: "huge.sfc",
+      size: MAX_ROM_UPLOAD_BYTES + 1,
+      arrayBuffer: async () => new ArrayBuffer(0),
+    }),
+    /16 MiB/
+  );
+  assert.equal(
+    formatRomSwapStatus({ rom_name: "demo.sfc", mode: "keep_state", frame: 12 }),
+    "Reloaded demo.sfc · keep_state · frame 12"
+  );
+
+  cleanup();
+});
+
+test("A/B Compare routes keys per Input Target (Both/A/B), releases on switch, and swaps ROMs", async (t) => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevLoc = globalThis.location;
+  const prevFetch = globalThis.fetch;
+
+  const nodes = new Map();
+  class AbEl {
+    constructor(id = "", tagName = "DIV") {
+      this.id = id;
+      this.tagName = tagName;
+      this.classList = new MockClassList();
+      this.innerHTML = "";
+      this.textContent = "";
+      this.style = { setProperty(k, v) { this[k] = v; } };
+      this.dataset = {};
+      this.children = [];
+      this.listeners = new Map();
+      this.fields = new Map();
+      this.posted = [];
+      if (tagName === "IFRAME") {
+        this.contentWindow = {
+          synced: 0,
+          syncPlayControlFromServer() { this.synced++; },
+          focus() {},
+          postMessage: (msg, origin) => this.posted.push({ msg, origin }),
+        };
+      }
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type, ev = {}) {
+      for (const fn of [...(this.listeners.get(type) || [])]) fn(ev);
+    }
+    click() {
+      this.dispatch("click", { target: this, stopPropagation() {} });
+    }
+    focus() {}
+    blur() {}
+    cloneNode() { return new AbEl(this.id, this.tagName); }
+    replaceWith(next) { nodes.set(this.id, next); }
+    replaceChildren(...c) { this.children = []; this.append(...c); }
+    append(...c) { this.children.push(...c); }
+    appendChild(c) { this.children.push(c); }
+    setAttribute(k, v) { this[k] = String(v); }
+    getAttribute(k) { return this[k] ?? null; }
+    remove() {}
+    closest() { return null; }
+    querySelector(sel) {
+      if (!this.fields.has(sel)) {
+        const tag = sel === "#ide-ab-fa" || sel === "#ide-ab-fb" ? "IFRAME" : "DIV";
+        this.fields.set(sel, new AbEl(sel, tag));
+      }
+      return this.fields.get(sel);
+    }
+    querySelectorAll(sel) {
+      if (sel === "[data-ab-mode]") {
+        this.abModeButtons ||= ["wipe", "side", "flip"].map((m) => {
+          const b = new AbEl(`ab-${m}`, "BUTTON");
+          b.dataset.abMode = m;
+          return b;
+        });
+        return this.abModeButtons;
+      }
+      if (sel === "[data-ab-input]") {
+        this.abInputButtons ||= ["both", "a", "b"].map((tgt) => {
+          const b = new AbEl(`ab-in-${tgt}`, "BUTTON");
+          b.dataset.abInput = tgt;
+          if (tgt === "both") b.classList.add("active");
+          return b;
+        });
+        return this.abInputButtons;
+      }
+      return [];
+    }
+  }
+
+  const el = (id) => {
+    if (!nodes.has(id)) nodes.set(id, new AbEl(id));
+    return nodes.get(id);
+  };
+  const viewBtns = ["workbench", "compare"].map((wsView) => {
+    const b = el(`btn-ws-${wsView}`);
+    b.dataset = { wsView };
+    return b;
+  });
+  const wsPanels = ["workbench", "compare"].map((wsView) => el(`ws-${wsView}`));
+  wsPanels[0].classList.add("active");
+
+  const winEl = new AbEl("window");
+  winEl.innerWidth = 1440;
+  winEl.localStorage = { setItem() {}, getItem: () => null };
+  globalThis.window = winEl;
+  globalThis.location = { origin: "http://127.0.0.1:9998" };
+  globalThis.document = {
+    documentElement: new AbEl("html"),
+    getElementById: el,
+    createElement: (tag) => new AbEl("", tag.toUpperCase()),
+    querySelectorAll: (sel) => (sel === ".ide-view-btn" ? viewBtns : sel === ".ide-ws-panel" ? wsPanels : []),
+  };
+
+  const fetchLog = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    fetchLog.push({ url, opts });
+    if (url === "/api/status") {
+      return Response.json({ sylph_enabled: true, sylph_compare_enabled: true, safe_sylph_tools: ["sylph_state"] });
+    }
+    if (url === "/api/ide/resources") return Response.json({ resources: [] });
+    if (url === "/api/sylph-b/tool") {
+      return Response.json({ ok: true, result: { slots: [{ slot: "b_cp", frame: 25 }] } });
+    }
+    if (url === "/api/sylph/rom/swap" || url === "/api/sylph-b/rom/swap") {
+      const isBin = opts.headers?.["Content-Type"] === "application/octet-stream";
+      if (isBin) {
+        return Response.json({
+          ok: true,
+          rom_name: opts.headers["X-Sylph-Rom-Name"],
+          mode: opts.headers["X-Sylph-Reload-Mode"],
+          loaded_slot: opts.headers["X-Sylph-Slot"],
+          frame: 88,
+        });
+      }
+      const body = JSON.parse(opts.body || "{}");
+      return Response.json({
+        ok: true,
+        rom_name: url.includes("sylph-b") ? "target_b.sfc" : "target_a.sfc",
+        mode: body.mode,
+        loaded_slot: body.slot,
+        frame: 25,
+      });
+    }
+    return Response.json({ ok: true });
+  };
+
+  t.after(() => {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.location = prevLoc;
+    globalThis.fetch = prevFetch;
+  });
+
+  const flush = () => new Promise((r) => setImmediate(r));
+  await import("../../main/resources/sozo/sozostudio/web/ide/shell.js?ab-input-and-swap");
+  await flush();
+  await flush();
+
+  el("btn-ws-compare").click();
+  const cmp = el("ws-compare-mount");
+  const stage = cmp.querySelector(".ide-ab-stage");
+  const frameA = cmp.querySelector("#ide-ab-fa");
+  const frameB = cmp.querySelector("#ide-ab-fb");
+  const btnBoth = cmp.abInputButtons.find((b) => b.dataset.abInput === "both");
+  const btnA = cmp.abInputButtons.find((b) => b.dataset.abInput === "a");
+  const btnB = cmp.abInputButtons.find((b) => b.dataset.abInput === "b");
+
+  // 1) Switch to A only -> releases both A and B first, then routes keys only to A
+  stage.dispatch("keydown", keyEvent("KeyE"));
+  assert.equal(frameA.posted.length, 1);
+  assert.equal(frameB.posted.length, 1);
+
+  frameA.posted.length = 0;
+  frameB.posted.length = 0;
+  btnA.click();
+  assert.deepEqual(frameA.posted.map((p) => p.msg), [{ type: "sylph:release" }]);
+  assert.deepEqual(frameB.posted.map((p) => p.msg), [{ type: "sylph:release" }]);
+  assert.equal(btnA.getAttribute("aria-pressed"), "true");
+  assert.equal(btnBoth.getAttribute("aria-pressed"), "false");
+
+  frameA.posted.length = 0;
+  frameB.posted.length = 0;
+  stage.dispatch("keydown", keyEvent("KeyF"));
+  assert.equal(frameA.posted.length, 1);
+  assert.equal(frameA.posted[0].msg.code, "KeyF");
+  assert.equal(frameB.posted.length, 0);
+
+  // 2) Switch to B only -> releases both A and B, then routes keys only to B
+  frameA.posted.length = 0;
+  frameB.posted.length = 0;
+  btnB.click();
+  assert.deepEqual(frameA.posted.map((p) => p.msg), [{ type: "sylph:release" }]);
+  assert.deepEqual(frameB.posted.map((p) => p.msg), [{ type: "sylph:release" }]);
+
+  frameA.posted.length = 0;
+  frameB.posted.length = 0;
+  stage.dispatch("keydown", keyEvent("KeyS"));
+  assert.equal(frameA.posted.length, 0);
+  assert.equal(frameB.posted.length, 1);
+  assert.equal(frameB.posted[0].msg.code, "KeyS");
+
+  // 3) A/B Compare ROM reload in load_state on Target B fetches slots, posts swap, syncs frameB
+  const romTarget = cmp.querySelector("#ide-ab-rom-target");
+  const romMode = cmp.querySelector("#ide-ab-rom-mode");
+  const romSlot = cmp.querySelector("#ide-ab-rom-slot");
+  const romReload = cmp.querySelector("#ide-ab-rom-reload");
+  const romFile = cmp.querySelector("#ide-ab-rom-file");
+  const romStatus = cmp.querySelector("#ide-ab-rom-status");
+
+  romTarget.value = "b";
+  romMode.value = "load_state";
+  romMode.dispatch("change");
+  await flush();
+  await flush();
+  assert.equal(romSlot.value, "b_cp");
+
+  romReload.click();
+  await flush();
+  await flush();
+  const jsonSwap = fetchLog.find((f) => f.url === "/api/sylph-b/rom/swap");
+  assert.ok(jsonSwap);
+  assert.deepEqual(JSON.parse(jsonSwap.opts.body), {
+    source: "current",
+    mode: "load_state",
+    slot: "b_cp",
+    allow_rom_mismatch: true,
+  });
+  assert.equal(frameB.contentWindow.synced, 1);
+  assert.equal(romStatus.textContent, "Reloaded target_b.sfc · load_state · frame 25 · slot b_cp (paused)");
+
+  // 4) A/B Compare binary ROM swap on Target A
+  romTarget.value = "a";
+  romMode.value = "cold_boot";
+  romMode.dispatch("change");
+  romFile.value = "custom_a.sfc";
+  romFile.files = [
+    {
+      name: "custom_a.sfc",
+      size: 4,
+      arrayBuffer: async () => new Uint8Array([9, 8, 7, 6]).buffer,
+    },
+  ];
+  romFile.dispatch("change");
+  await flush();
+  await flush();
+  assert.equal(romFile.value, "");
+  const binSwap = fetchLog.find((f) => f.url === "/api/sylph/rom/swap");
+  assert.ok(binSwap);
+  assert.equal(binSwap.opts.headers["X-Sylph-Rom-Name"], "custom_a.sfc");
+  assert.equal(binSwap.opts.headers["X-Sylph-Reload-Mode"], "cold_boot");
+  assert.equal(frameA.contentWindow.synced, 1);
+  assert.equal(romStatus.textContent, "Reloaded custom_a.sfc · cold_boot · frame 88");
 });
 

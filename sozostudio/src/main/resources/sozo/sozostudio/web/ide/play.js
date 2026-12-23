@@ -3,6 +3,95 @@
 
 const suites = new Map();
 
+export const MAX_ROM_UPLOAD_BYTES = 16 * 1024 * 1024;
+export const ROM_RELOAD_MODES = new Set(["keep_state", "load_state", "cold_boot"]);
+
+export function romSwapEndpoint(target = "a") {
+  return target === "b" ? "/api/sylph-b/rom/swap" : "/api/sylph/rom/swap";
+}
+
+export function sylphToolEndpoint(target = "a") {
+  return target === "b" ? "/api/sylph-b/tool" : "/api/sylph/tool";
+}
+
+export function formatRomSwapStatus(res, fallbackMode = "keep_state") {
+  const name = res?.rom_name || "ROM";
+  const mode = res?.mode || fallbackMode || "keep_state";
+  const frame = res?.frame ?? "—";
+  let text = `Reloaded ${name} · ${mode} · frame ${frame}`;
+  if (mode === "load_state") {
+    if (res?.loaded_slot) text += ` · slot ${res.loaded_slot}`;
+    text += " (paused)";
+  }
+  return text;
+}
+
+export function sanitizeRomHeaderName(rawName) {
+  const trimmed = String(rawName || "").trim();
+  const match = /^(.*?)(\.(?:sfc|smc))$/i.exec(trimmed);
+  if (!match || !match[1]) return null;
+  const ext = match[2].toLowerCase();
+  let stem = match[1].replace(/[^A-Za-z0-9._-]/g, "_").replace(/\.{2,}/g, "_");
+  if (!stem || /^[._]+$/.test(stem)) {
+    return "swapped" + ext;
+  }
+  if (stem.length > 124) {
+    stem = stem.slice(0, 124);
+  }
+  return stem + ext;
+}
+
+export async function postRomBinarySwap(
+  target,
+  file,
+  { mode = "keep_state", slot = "", allowRomMismatch = true } = {},
+  fetchImpl = globalThis.fetch
+) {
+  if (!ROM_RELOAD_MODES.has(mode)) {
+    throw new Error("Invalid reload mode: " + mode);
+  }
+  if (mode === "load_state" && !String(slot || "").trim()) {
+    throw new Error("Select a checkpoint slot for Load state");
+  }
+  const safeName = sanitizeRomHeaderName(file?.name);
+  if (!safeName) {
+    throw new Error("Choose a .sfc or .smc ROM file");
+  }
+  if (typeof file?.size === "number") {
+    if (file.size <= 0) throw new Error("ROM file is empty");
+    if (file.size > MAX_ROM_UPLOAD_BYTES) throw new Error("ROM file exceeds 16 MiB limit");
+  }
+  const bytes = await file.arrayBuffer();
+  if (!bytes || bytes.byteLength === 0) throw new Error("ROM file is empty");
+  if (bytes.byteLength > MAX_ROM_UPLOAD_BYTES) throw new Error("ROM file exceeds 16 MiB limit");
+  const headers = {
+    "Content-Type": "application/octet-stream",
+    "X-Sylph-Rom-Name": safeName,
+    "X-Sylph-Reload-Mode": mode,
+    "X-Sylph-Allow-Rom-Mismatch": allowRomMismatch ? "true" : "false",
+  };
+  if (mode === "load_state") {
+    headers["X-Sylph-Slot"] = String(slot).trim();
+  }
+  const res = await fetchImpl(romSwapEndpoint(target), {
+    method: "POST",
+    cache: "no-store",
+    headers,
+    body: bytes,
+  });
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = { error: text };
+  }
+  if (!res.ok || data?.ok === false) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
 export const PLAY_FORWARDED_CODES = new Set([
   "Space",
   "Tab",
@@ -215,6 +304,7 @@ export async function mountPlay(container, ctx) {
 
   let closed = false;
   let frameA = null;
+  let frameB = null;
   let detachKeyboard = null;
   const cleanup = () => {
     if (closed) return;
@@ -292,6 +382,7 @@ export async function mountPlay(container, ctx) {
     frame.title = title;
     frame.src = "/embed/sylph-" + id + "/?view=play&embed=1" + (id === "b" ? "&muted=1" : "");
     if (id === "a") frameA = frame;
+    if (id === "b") frameB = frame;
   }
   if (a) addView("a", "A · Primary");
   if (b) addView("b", "B · Compare (muted)");
@@ -304,13 +395,15 @@ export async function mountPlay(container, ctx) {
   }
   message.textContent = "Focus a player for live input. Targets run independently.";
 
-  const syncFrameA = () => {
+  const syncFrame = (target = "a") => {
+    const f = target === "b" ? frameB : frameA;
     try {
-      if (frameA && frameA.contentWindow && typeof frameA.contentWindow.syncPlayControlFromServer === "function") {
-        frameA.contentWindow.syncPlayControlFromServer();
+      if (f && f.contentWindow && typeof f.contentWindow.syncPlayControlFromServer === "function") {
+        f.contentWindow.syncPlayControlFromServer();
       }
     } catch {}
   };
+  const syncFrameA = () => syncFrame("a");
 
   const playBar = add(controls, "div");
   if (a) {
@@ -348,22 +441,6 @@ export async function mountPlay(container, ctx) {
     );
   }
 
-  if (s.pack_reload_enabled) {
-    const target = b ? "b" : "a";
-    button(playBar, "Pack & reload " + target.toUpperCase(), async () => {
-      if (!confirm("Replace the running ROM on " + target.toUpperCase() + " with the workspace build?")) {
-        return "Cancelled";
-      }
-      const r = await ctx.post("/api/pack-and-reload", { target, expand_4m: false });
-      if (!r.reloaded || r.reload_error) {
-        throw new Error(r.reload_error || "Reload not confirmed");
-      }
-      return "Reload acknowledged by " + target.toUpperCase();
-    });
-  } else {
-    add(controls, "p", "Workspace hot reload is not advertised by this provider.");
-  }
-
   if (a) {
     const hints = add(
       playBar,
@@ -373,7 +450,223 @@ export async function mountPlay(container, ctx) {
     hints.className = "ide-play-shortcuts";
   }
 
-  if (!a || !s.safe_sylph_tools?.includes("sylph_state")) {
+  // Compact ROM Reload / Swap control strip
+  const addOption = (sel, text, value) => {
+    const opt = add(sel, "option", text);
+    opt.value = value;
+    return opt;
+  };
+  const romStrip = add(controls, "div");
+  romStrip.className = "ide-play-rom-strip";
+  const romTitle = add(romStrip, "span", "ROM");
+  romTitle.className = "ide-play-strip-label";
+
+  let romTargetSelect = null;
+  if (a && b) {
+    const targetWrap = add(romStrip, "label", "Target");
+    targetWrap.className = "ide-play-inline-field";
+    romTargetSelect = add(targetWrap, "select");
+    romTargetSelect.setAttribute("data-role", "rom-target");
+    romTargetSelect.setAttribute("aria-label", "ROM target");
+    addOption(romTargetSelect, "A · Primary", "a");
+    addOption(romTargetSelect, "B · Compare", "b");
+    romTargetSelect.value = "a";
+  }
+  const selectedRomTarget = () => {
+    if (romTargetSelect) return romTargetSelect.value || "a";
+    return a ? "a" : "b";
+  };
+
+  const modeWrap = add(romStrip, "label", "Mode");
+  modeWrap.className = "ide-play-inline-field";
+  const romMode = add(modeWrap, "select");
+  romMode.setAttribute("data-role", "rom-mode");
+  romMode.setAttribute("aria-label", "Reload mode");
+  addOption(romMode, "Keep state", "keep_state");
+  addOption(romMode, "Load state", "load_state");
+  addOption(romMode, "Cold boot", "cold_boot");
+  romMode.value = "keep_state";
+
+  let slotBWrap = null;
+  let slotBSelect = null;
+  let refreshSlotsA = null;
+  let slotsA = null;
+  const canState = Boolean(s.safe_sylph_tools?.includes("sylph_state"));
+  const listSlotsFor = async (target) => {
+    const r = await ctx.post(sylphToolEndpoint(target), {
+      tool: "sylph_state",
+      args: { op: "list" },
+    });
+    if (!r.ok || !r.result || !Array.isArray(r.result.slots)) {
+      throw new Error(r.error || "Slot listing unavailable");
+    }
+    return r.result.slots;
+  };
+  let refreshSlotsB = null;
+  if (b && canState) {
+    slotBWrap = add(romStrip, "label", "Slot B");
+    slotBWrap.className = "ide-play-inline-field ide-play-slot-b hidden";
+    slotBSelect = add(slotBWrap, "select");
+    slotBSelect.setAttribute("data-role", "rom-slot-b");
+    slotBSelect.setAttribute("aria-label", "Target B checkpoint slot");
+    refreshSlotsB = async (selected = slotBSelect.value) => {
+      const list = await listSlotsFor("b");
+      slotBSelect.replaceChildren();
+      for (const x of list) {
+        addOption(slotBSelect, x.slot + " · frame " + x.frame, x.slot);
+      }
+      if (list.some((x) => x.slot === selected)) slotBSelect.value = selected;
+      else slotBSelect.value = list[0]?.slot || "";
+      return list.length + " checkpoints";
+    };
+  }
+
+  const updateSlotBVisibility = () => {
+    if (!slotBWrap) return;
+    const show = selectedRomTarget() === "b" && romMode.value === "load_state";
+    slotBWrap.classList.toggle("hidden", !show);
+    if (show && refreshSlotsB) {
+      refreshSlotsB().catch(() => {});
+    }
+  };
+  romMode.onchange = updateSlotBVisibility;
+  if (romTargetSelect) romTargetSelect.onchange = updateSlotBVisibility;
+
+  const romMismatchWrap = add(romStrip, "label");
+  romMismatchWrap.className = "ide-play-check";
+  const romAllowMismatch = add(romMismatchWrap, "input");
+  romAllowMismatch.type = "checkbox";
+  romAllowMismatch.checked = true;
+  romAllowMismatch.setAttribute("data-role", "rom-allow-mismatch");
+  add(romMismatchWrap, "span", "Allow ROM mismatch (size/mapper)");
+
+  const resolveRomSlot = (target, mode) => {
+    if (mode !== "load_state") return "";
+    const slot = target === "b" ? slotBSelect?.value || "" : slotsA?.value || "";
+    if (!String(slot).trim()) {
+      throw new Error("Select a checkpoint slot for Load state");
+    }
+    return String(slot).trim();
+  };
+
+  const refreshAfterSwap = async (target) => {
+    syncFrame(target);
+    if (target === "a" && refreshSlotsA) {
+      await refreshSlotsA().catch(() => {});
+    } else if (target === "b" && refreshSlotsB && romMode.value === "load_state") {
+      await refreshSlotsB().catch(() => {});
+    }
+  };
+
+  const reloadBtn = button(
+    romStrip,
+    "Reload ROM",
+    async () => {
+      const target = selectedRomTarget();
+      const mode = romMode.value || "keep_state";
+      const slot = resolveRomSlot(target, mode);
+      const payload = {
+        source: "current",
+        mode,
+        allow_rom_mismatch: Boolean(romAllowMismatch.checked),
+      };
+      if (mode === "load_state") payload.slot = slot;
+      const r = await ctx.post(romSwapEndpoint(target), payload);
+      if (r?.ok === false) throw new Error(r.error || "ROM reload failed");
+      await refreshAfterSwap(target);
+      return formatRomSwapStatus(r, mode);
+    },
+    { blurAfter: true }
+  );
+  reloadBtn.setAttribute("data-role", "rom-reload-btn");
+
+  if (s.pack_reload_enabled) {
+    const packBtn = button(
+      romStrip,
+      "Pack & Reload",
+      async () => {
+        const target = selectedRomTarget();
+        const mode = romMode.value || "keep_state";
+        const slot = resolveRomSlot(target, mode);
+        const payload = {
+          target,
+          expand_4m: false,
+          mode,
+          allow_rom_mismatch: Boolean(romAllowMismatch.checked),
+        };
+        if (mode === "load_state") payload.slot = slot;
+        const r = await ctx.post("/api/pack-and-reload", payload);
+        if (!r.reloaded || r.reload_error) {
+          throw new Error(r.reload_error || "Reload not confirmed");
+        }
+        await refreshAfterSwap(target);
+        if (r.rom_name || r.frame != null) {
+          return formatRomSwapStatus(r, mode);
+        }
+        return "Reload acknowledged by " + target.toUpperCase();
+      },
+      { blurAfter: true }
+    );
+    packBtn.setAttribute("data-role", "rom-pack-reload-btn");
+  }
+
+  const romFileInput = add(romStrip, "input");
+  romFileInput.type = "file";
+  romFileInput.accept = ".sfc,.smc";
+  romFileInput.className = "ide-play-file-input";
+  romFileInput.setAttribute("data-role", "rom-file-input");
+  romFileInput.setAttribute("aria-label", "Choose .sfc or .smc ROM file");
+  romFileInput.hidden = true;
+  romFileInput.tabIndex = -1;
+
+  const swapBtn = add(romStrip, "button", "Swap .sfc/.smc…");
+  swapBtn.type = "button";
+  swapBtn.setAttribute("data-role", "rom-swap-btn");
+  swapBtn.onclick = () => {
+    if (closed || controls.disabled) return;
+    const target = selectedRomTarget();
+    const mode = romMode.value || "keep_state";
+    try {
+      resolveRomSlot(target, mode);
+    } catch (e) {
+      message.textContent = e.message;
+      swapBtn.blur?.();
+      return;
+    }
+    romFileInput.click?.();
+    swapBtn.blur?.();
+  };
+
+  romFileInput.onchange = async () => {
+    const file = romFileInput.files?.[0];
+    romFileInput.value = "";
+    if (!file || closed || controls.disabled) return;
+    const target = selectedRomTarget();
+    const mode = romMode.value || "keep_state";
+    controls.disabled = true;
+    message.textContent = "Swapping " + (file.name || "ROM") + "…";
+    try {
+      const slot = resolveRomSlot(target, mode);
+      const r = await postRomBinarySwap(target, file, {
+        mode,
+        slot,
+        allowRomMismatch: Boolean(romAllowMismatch.checked),
+      });
+      await refreshAfterSwap(target);
+      message.textContent = formatRomSwapStatus(r, mode);
+    } catch (e) {
+      message.textContent = e.message;
+    } finally {
+      controls.disabled = false;
+      romFileInput.value = "";
+    }
+  };
+
+  if (!s.pack_reload_enabled) {
+    add(controls, "p", "Workspace hot reload is not advertised by this provider.");
+  }
+
+  if (!a || !canState) {
     add(controls, "p", "Checkpoints and replay tests require primary Sylph state access.");
     return cleanup;
   }
@@ -391,21 +684,26 @@ export async function mountPlay(container, ctx) {
   const bar = add(controls, "div");
   const name = field(bar, "New slot");
   const slots = field(bar, "Saved slot", "select");
+  slots.setAttribute("data-role", "checkpoint-slot-select");
+  slotsA = slots;
   const mismatchLabel = add(bar, "label", "Allow ROM mismatch (expanded ROM, SRAM-compatible)");
   const allowMismatch = add(mismatchLabel, "input");
   allowMismatch.type = "checkbox";
   allowMismatch.checked = false;
+  allowMismatch.setAttribute("data-role", "replay-allow-mismatch");
 
   async function refresh(selected = slots.value) {
     const r = await stateOp("list");
     if (!Array.isArray(r.slots)) throw new Error("Slot listing unavailable");
     slots.replaceChildren();
     for (const x of r.slots) {
-      slots.add(new Option(x.slot + " · frame " + x.frame, x.slot));
+      addOption(slots, x.slot + " · frame " + x.frame, x.slot);
     }
     if (r.slots.some((x) => x.slot === selected)) slots.value = selected;
+    else slots.value = r.slots[0]?.slot || "";
     return r.slots.length + " checkpoints";
   }
+  refreshSlotsA = refresh;
 
   button(bar, "Refresh", () => refresh());
   button(bar, "Save", async () => {

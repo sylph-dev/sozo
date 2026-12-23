@@ -56,6 +56,42 @@
   align-self: center;
   margin-inline-start: auto;
 }
+.ide-play .ide-play-rom-strip {
+  align-items: center;
+  gap: 0.55rem 0.7rem;
+}
+.ide-play .ide-play-strip-label {
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  padding-inline-end: 0.25rem;
+}
+.ide-play .ide-play-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 0 1 auto;
+}
+.ide-play .ide-play-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: 0 1 auto;
+  cursor: pointer;
+  user-select: none;
+}
+.ide-play .ide-play-check input[type="checkbox"] {
+  margin: 0;
+  padding: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+}
+.ide-play .ide-play-file-input {
+  display: none;
+}
 .ide-play label {
   display: grid;
   gap: 0.25rem;

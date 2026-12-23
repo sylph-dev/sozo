@@ -22,6 +22,7 @@ import sozo.kintsugi.json.JsonValue;
 /** Shared HTTP/JSON/path utilities used by Sozo Studio Core and game-specific studio plugins. */
 public final class StudioHttpUtil {
   public static final int MAX_BODY_BYTES = 4 * 1024 * 1024;
+  public static final int MAX_ROM_UPLOAD_BYTES = 16 * 1024 * 1024;
   private static final Pattern SAFE_SEGMENT = Pattern.compile("^[A-Za-z0-9._-]+$");
 
   private StudioHttpUtil() {}
@@ -112,6 +113,46 @@ public final class StudioHttpUtil {
     }
   }
 
+  /**
+   * Reads a request body up to {@code maxBytes}, checking {@code Content-Length} up front and
+   * enforcing a strict streaming cap so oversized uploads fail with {@link
+   * PayloadTooLargeException} (HTTP 413).
+   */
+  public static byte[] readBodyBytesBounded(HttpExchange exchange, int maxBytes)
+      throws IOException {
+    String clHeader = exchange.getRequestHeaders().getFirst("Content-Length");
+    if (clHeader != null && !clHeader.isBlank()) {
+      long declared;
+      try {
+        declared = Long.parseLong(clHeader.trim());
+      } catch (NumberFormatException e) {
+        throw new BadRequestException("Invalid Content-Length header");
+      }
+      if (declared < 0) {
+        throw new BadRequestException("Invalid Content-Length header");
+      }
+      if (declared > maxBytes) {
+        throw new PayloadTooLargeException(
+            "Request body exceeds maximum size of " + maxBytes + " bytes");
+      }
+    }
+    try (InputStream is = exchange.getRequestBody()) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      byte[] buf = new byte[8192];
+      long total = 0;
+      int n;
+      while ((n = is.read(buf)) >= 0) {
+        total += n;
+        if (total > maxBytes) {
+          throw new PayloadTooLargeException(
+              "Request body exceeds maximum size of " + maxBytes + " bytes");
+        }
+        out.write(buf, 0, n);
+      }
+      return out.toByteArray();
+    }
+  }
+
   public static String[] splitPath(String rawPath) {
     String stripped = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
     if (stripped.isEmpty()) {
@@ -163,6 +204,14 @@ public final class StudioHttpUtil {
     private static final long serialVersionUID = 1L;
 
     public BadRequestException(String message) {
+      super(message);
+    }
+  }
+
+  public static final class PayloadTooLargeException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    public PayloadTooLargeException(String message) {
       super(message);
     }
   }

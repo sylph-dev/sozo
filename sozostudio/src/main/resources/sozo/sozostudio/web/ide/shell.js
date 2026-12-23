@@ -2,7 +2,16 @@
 // tabs with dirty guards, navigation history, help popovers, generic Palette Lab & A/B Compare.
 
 import { mountEditor } from "./editor.js";
-import { mountPlay, PLAY_FORWARDED_CODES, buildSylphKeyMessage, postSylphMessage } from "./play.js";
+import {
+  mountPlay,
+  PLAY_FORWARDED_CODES,
+  buildSylphKeyMessage,
+  postSylphMessage,
+  romSwapEndpoint,
+  sylphToolEndpoint,
+  postRomBinarySwap,
+  formatRomSwapStatus,
+} from "./play.js";
 import { mountAssist } from "./assist.js";
 
 const $ = (id) => document.getElementById(id);
@@ -49,6 +58,7 @@ const state = {
   cmpMode: "wipe",
   cmpWipePct: 50,
   cmpFlipB: false,
+  cmpInputTarget: "both",
   cmpMounted: false,
   cmpRelease: null,
 };
@@ -977,14 +987,41 @@ function mountGenericAbCompare(container) {
     return;
   }
   state.cmpMounted = true;
+  state.cmpInputTarget = "both";
+  const defaultTarget = s.sylph_enabled ? "a" : "b";
   container.innerHTML = `
     <div class="ide-toolbar">
-      <button class="ide-btn" data-ab-mode="wipe">Split-Wipe</button>
-      <button class="ide-btn" data-ab-mode="side">Side-by-Side</button>
-      <button class="ide-btn" data-ab-mode="flip">Flip (Tab)</button>
-      <input id="ide-ab-slider" type="range" min="0" max="100" value="50">
-      <button id="ide-ab-sync" class="ide-btn">Sync State A → B</button>
-      <button id="ide-ab-reload" class="ide-btn ide-btn-primary">Pack &amp; Hot-Reload B</button>
+      <button type="button" class="ide-btn" data-ab-mode="wipe">Split-Wipe</button>
+      <button type="button" class="ide-btn" data-ab-mode="side">Side-by-Side</button>
+      <button type="button" class="ide-btn" data-ab-mode="flip">Flip (Tab)</button>
+      <input id="ide-ab-slider" type="range" min="0" max="100" value="50" aria-label="Split wipe position">
+      <div class="ide-ab-seg" role="group" aria-label="Input target">
+        <span class="ide-muted ide-ab-seg-label">Input</span>
+        <button type="button" class="ide-btn active" data-ab-input="both" aria-pressed="true">Both</button>
+        <button type="button" class="ide-btn" data-ab-input="a" aria-pressed="false">A only</button>
+        <button type="button" class="ide-btn" data-ab-input="b" aria-pressed="false">B only</button>
+      </div>
+      <button type="button" id="ide-ab-sync" class="ide-btn">Sync State A → B</button>
+      <button type="button" id="ide-ab-reload" class="ide-btn ide-btn-primary">Pack &amp; Hot-Reload B</button>
+    </div>
+    <div class="ide-toolbar ide-ab-rom-bar">
+      <span class="ide-muted ide-ab-rom-label">ROM</span>
+      <select id="ide-ab-rom-target" class="ide-select" aria-label="ROM swap target">
+        ${s.sylph_enabled ? '<option value="a">Target A</option>' : ""}
+        ${s.sylph_compare_enabled ? '<option value="b">Target B</option>' : ""}
+      </select>
+      <select id="ide-ab-rom-mode" class="ide-select" aria-label="ROM reload mode">
+        <option value="keep_state">Keep state</option>
+        <option value="load_state">Load state</option>
+        <option value="cold_boot">Cold boot</option>
+      </select>
+      <select id="ide-ab-rom-slot" class="ide-select hidden" aria-label="Checkpoint slot"></select>
+      <button type="button" id="ide-ab-rom-slots-refresh" class="ide-btn hidden" title="Refresh checkpoints" aria-label="Refresh checkpoints">↻</button>
+      <label class="ide-ab-check"><input id="ide-ab-rom-mismatch" type="checkbox" checked> Allow ROM mismatch</label>
+      <button type="button" id="ide-ab-rom-reload" class="ide-btn">Reload ROM</button>
+      <button type="button" id="ide-ab-rom-swap" class="ide-btn">Swap .sfc/.smc…</button>
+      <input id="ide-ab-rom-file" type="file" accept=".sfc,.smc" hidden tabindex="-1" aria-hidden="true">
+      <output id="ide-ab-rom-status" class="ide-ab-rom-status" aria-live="polite"></output>
     </div>
     <div class="ide-ab-stage" tabindex="0">
       <div id="ide-ab-vp" class="ide-ab-viewport mode-wipe">
@@ -1018,26 +1055,208 @@ function mountGenericAbCompare(container) {
     state.cmpWipePct = Number(e.target.value);
     applyAb();
   });
-  container.querySelector("#ide-ab-sync").addEventListener("click", () =>
-    apiPost("/api/sylph/sync-ab", {}).then(() => notify("Synced state A → B", "ok")).catch((e) => notify(e.message, "danger"))
-  );
-  container.querySelector("#ide-ab-reload").addEventListener("click", () =>
-    apiPost("/api/pack-and-reload", { target: "b" }).then(() => notify("Packed & hot-reloaded B", "ok")).catch((e) => notify(e.message, "danger"))
-  );
 
   const stage = container.querySelector(".ide-ab-stage");
   const frameA = s.sylph_enabled ? container.querySelector("#ide-ab-fa") : null;
   const frameB = s.sylph_compare_enabled ? container.querySelector("#ide-ab-fb") : null;
+  const syncAbFrame = (target) => {
+    const f = target === "b" ? frameB : frameA;
+    try {
+      if (f?.contentWindow && typeof f.contentWindow.syncPlayControlFromServer === "function") {
+        f.contentWindow.syncPlayControlFromServer();
+      }
+    } catch {}
+  };
+
   const heldAbCodes = new Set();
   const broadcastAb = (msg) => {
-    if (frameA) postSylphMessage(frameA, msg);
-    if (frameB) postSylphMessage(frameB, msg);
+    if (frameA && (state.cmpInputTarget === "both" || state.cmpInputTarget === "a")) {
+      postSylphMessage(frameA, msg);
+    }
+    if (frameB && (state.cmpInputTarget === "both" || state.cmpInputTarget === "b")) {
+      postSylphMessage(frameB, msg);
+    }
   };
   const releaseAb = () => {
     heldAbCodes.clear();
-    broadcastAb({ type: "sylph:release" });
+    if (frameA) postSylphMessage(frameA, { type: "sylph:release" });
+    if (frameB) postSylphMessage(frameB, { type: "sylph:release" });
   };
   state.cmpRelease = releaseAb;
+
+  const inputBtns = container.querySelectorAll("[data-ab-input]");
+  const applyInputTarget = (next) => {
+    if (next !== "both" && next !== "a" && next !== "b") return;
+    releaseAb();
+    state.cmpInputTarget = next;
+    inputBtns.forEach((btn) => {
+      const active = btn.dataset.abInput === next;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  };
+  inputBtns.forEach((btn) =>
+    btn.addEventListener("click", () => {
+      applyInputTarget(btn.dataset.abInput);
+      btn.blur?.();
+    })
+  );
+
+  // ROM Reload / Swap controls
+  const romTargetEl = container.querySelector("#ide-ab-rom-target");
+  const romModeEl = container.querySelector("#ide-ab-rom-mode");
+  const romSlotEl = container.querySelector("#ide-ab-rom-slot");
+  const romSlotRefreshBtn = container.querySelector("#ide-ab-rom-slots-refresh");
+  const romMismatchEl = container.querySelector("#ide-ab-rom-mismatch");
+  const romReloadBtn = container.querySelector("#ide-ab-rom-reload");
+  const romSwapBtn = container.querySelector("#ide-ab-rom-swap");
+  const romFileEl = container.querySelector("#ide-ab-rom-file");
+  const romStatusEl = container.querySelector("#ide-ab-rom-status");
+  if (!romTargetEl.value) romTargetEl.value = defaultTarget;
+  if (!romModeEl.value) romModeEl.value = "keep_state";
+  if (romMismatchEl.checked === undefined) romMismatchEl.checked = true;
+
+  const getAbRomTarget = () => romTargetEl.value || defaultTarget;
+  const getAbRomMode = () => romModeEl.value || "keep_state";
+  const getAbAllowMismatch = () => romMismatchEl.checked !== false;
+
+  const loadAbSlots = async (target = getAbRomTarget()) => {
+    const prev = romSlotEl.value;
+    try {
+      const r = await apiPost(sylphToolEndpoint(target), {
+        tool: "sylph_state",
+        args: { op: "list" },
+      });
+      const list = Array.isArray(r?.result?.slots) ? r.result.slots : [];
+      romSlotEl.replaceChildren();
+      for (const x of list) {
+        const opt = document.createElement("option");
+        opt.value = x.slot;
+        opt.textContent = `${x.slot} · frame ${x.frame}`;
+        romSlotEl.append(opt);
+      }
+      if (list.some((x) => x.slot === prev)) romSlotEl.value = prev;
+      else romSlotEl.value = list[0]?.slot || "";
+    } catch (e) {
+      romStatusEl.textContent = e.message;
+    }
+  };
+
+  const syncAbSlotUi = () => {
+    const needSlot = getAbRomMode() === "load_state";
+    romSlotEl.classList.toggle("hidden", !needSlot);
+    romSlotRefreshBtn.classList.toggle("hidden", !needSlot);
+    if (needSlot) {
+      loadAbSlots(getAbRomTarget());
+    }
+  };
+  romModeEl.addEventListener("change", syncAbSlotUi);
+  romTargetEl.addEventListener("change", () => {
+    if (getAbRomMode() === "load_state") loadAbSlots(getAbRomTarget());
+  });
+  romSlotRefreshBtn.addEventListener("click", () => loadAbSlots(getAbRomTarget()));
+
+  const resolveAbSlot = (mode) => {
+    if (mode !== "load_state") return "";
+    const slot = String(romSlotEl.value || "").trim();
+    if (!slot) throw new Error("Select a checkpoint slot for Load state");
+    return slot;
+  };
+
+  romReloadBtn.addEventListener("click", async () => {
+    const target = getAbRomTarget();
+    const mode = getAbRomMode();
+    try {
+      const slot = resolveAbSlot(mode);
+      const payload = {
+        source: "current",
+        mode,
+        allow_rom_mismatch: getAbAllowMismatch(),
+      };
+      if (mode === "load_state") payload.slot = slot;
+      romStatusEl.textContent = `Reloading ${target.toUpperCase()}…`;
+      const r = await apiPost(romSwapEndpoint(target), payload);
+      if (r?.ok === false) throw new Error(r.error || "ROM reload failed");
+      syncAbFrame(target);
+      if (mode === "load_state") await loadAbSlots(target);
+      const status = formatRomSwapStatus(r, mode);
+      romStatusEl.textContent = status;
+      notify(status, "ok");
+    } catch (e) {
+      romStatusEl.textContent = e.message;
+      notify(e.message, "danger");
+    }
+  });
+
+  romSwapBtn.addEventListener("click", () => {
+    const mode = getAbRomMode();
+    try {
+      resolveAbSlot(mode);
+    } catch (e) {
+      romStatusEl.textContent = e.message;
+      notify(e.message, "danger");
+      return;
+    }
+    romFileEl.click?.();
+  });
+
+  romFileEl.addEventListener("change", async () => {
+    const file = romFileEl.files?.[0];
+    romFileEl.value = "";
+    if (!file) return;
+    const target = getAbRomTarget();
+    const mode = getAbRomMode();
+    try {
+      const slot = resolveAbSlot(mode);
+      romStatusEl.textContent = `Swapping ${target.toUpperCase()} (${file.name})…`;
+      const r = await postRomBinarySwap(target, file, {
+        mode,
+        slot,
+        allowRomMismatch: getAbAllowMismatch(),
+      });
+      syncAbFrame(target);
+      if (mode === "load_state") await loadAbSlots(target);
+      const status = formatRomSwapStatus(r, mode);
+      romStatusEl.textContent = status;
+      notify(status, "ok");
+    } catch (e) {
+      romStatusEl.textContent = e.message;
+      notify(e.message, "danger");
+    } finally {
+      romFileEl.value = "";
+    }
+  });
+
+  container.querySelector("#ide-ab-sync").addEventListener("click", () =>
+    apiPost("/api/sylph/sync-ab", {})
+      .then(() => {
+        syncAbFrame("b");
+        notify("Synced state A → B", "ok");
+      })
+      .catch((e) => notify(e.message, "danger"))
+  );
+  container.querySelector("#ide-ab-reload").addEventListener("click", async () => {
+    const mode = getAbRomMode();
+    try {
+      const slot = resolveAbSlot(mode);
+      const payload = {
+        target: "b",
+        mode,
+        allow_rom_mismatch: getAbAllowMismatch(),
+      };
+      if (mode === "load_state") payload.slot = slot;
+      const r = await apiPost("/api/pack-and-reload", payload);
+      if (!r.reloaded || r.reload_error) throw new Error(r.reload_error || "Reload not confirmed");
+      syncAbFrame("b");
+      const status = r.rom_name || r.frame != null ? formatRomSwapStatus(r, mode) : "Packed & hot-reloaded B";
+      romStatusEl.textContent = status;
+      notify(status, "ok");
+    } catch (e) {
+      romStatusEl.textContent = e.message;
+      notify(e.message, "danger");
+    }
+  });
+
   if (stage && typeof stage.addEventListener === "function") {
     stage.addEventListener("keydown", (ev) => {
       if (!ev || ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;

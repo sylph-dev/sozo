@@ -46,6 +46,16 @@ public interface StudioSession {
     return Optional.empty();
   }
 
+  /**
+   * Returns the most recently packed workspace ROM path, if known by this session.
+   *
+   * <p>Used as a fallback by {@code POST /api/sylph/rom/swap} when {@code source} is {@code
+   * "packed"}.
+   */
+  default Optional<Path> lastPackedRom() {
+    return Optional.empty();
+  }
+
   /** Optional hook invoked after Core's generic BGR555 Palette Lab writes a palette JSON to disk. */
   default void afterPaletteSaved(String paletteId, List<List<Integer>> rows, boolean syncExtra)
       throws IOException {}
