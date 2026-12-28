@@ -8,8 +8,8 @@ import java.util.Optional;
  *
  * <p>Plugins are discovered via {@link java.util.ServiceLoader} (from the classpath or an external
  * plugin JAR directory via {@link SozoPluginRegistry}). Only {@link #romProfile()} is required;
- * map, sprite, text, and script lifters are returned as {@link Optional} so games can onboard
- * incrementally.
+ * map, sprite, audio, text, and script lifters are returned as {@link Optional} so games can
+ * onboard incrementally.
  */
 public interface SozoGamePlugin {
 
@@ -48,6 +48,11 @@ public interface SozoGamePlugin {
 
   /** Optional sprite/OAM/palette lifter capability. */
   default Optional<SpriteLiftAdapter> spriteAdapter() {
+    return Optional.empty();
+  }
+
+  /** Optional audio track metadata lifter and SPC/WAV export capability. */
+  default Optional<AudioLiftAdapter> audioAdapter() {
     return Optional.empty();
   }
 
