@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Test & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Hygiene check
+        run: ./scripts/hygiene_check.sh
+
+      - name: Gradle check (core modules)
+        run: |
+          for mod in sozo-plugin-api kintsugi luascript sozomap sozosprite; do
+            echo "::group::${mod}"
+            (cd "${mod}" && ./gradlew --no-daemon check)
+            echo "::endgroup::"
+          done
+
+      - name: Gradle check & installDist (sozostudio)
+        run: (cd sozostudio && ./gradlew --no-daemon check installDist)
+
+      - name: Sozo Studio Node.js syntax & unit tests
+        run: |
+          cd sozostudio
+          for f in src/main/resources/sozo/sozostudio/web/ide/*.js; do
+            node --check "$f"
+          done
+          node --test src/test/js/*.test.mjs
+
+      - name: Kataribe Python unit tests
+        run: (cd kataribe && python3 -m unittest discover -s tests -v)
+
+      - name: Plugin scaffolder smoke test
+        run: |
+          TMP_PLUGIN="$(mktemp -d /tmp/sozo-plugin-smoke.XXXXXX)"
+          trap 'rm -rf "${TMP_PLUGIN}"' EXIT
+          python3 scripts/new_plugin.py smoke_rpg \
+            --out "${TMP_PLUGIN}" \
+            --display-name "Smoke Test RPG"
+          (cd "${TMP_PLUGIN}" && "${GITHUB_WORKSPACE}/sozostudio/gradlew" --no-daemon check "-PsozoRoot=${GITHUB_WORKSPACE}")
+          PYTHONPATH="${GITHUB_WORKSPACE}/kataribe/src" python3 -m unittest discover -s "${TMP_PLUGIN}/kataribe" -v
+
+      - name: Verify Maven local publication
+        run: |
+          M2_STAGE="${RUNNER_TEMP}/sozo-m2"
+          mkdir -p "${M2_STAGE}"
+          for mod in sozo-plugin-api kintsugi luascript sozomap sozosprite sozostudio; do
+            (cd "${mod}" && ./gradlew --no-daemon publishToMavenLocal "-Dmaven.repo.local=${M2_STAGE}")
+          done
