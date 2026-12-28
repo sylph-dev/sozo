@@ -1,10 +1,11 @@
 plugins {
   id("java-library")
   id("application")
+  id("maven-publish")
 }
 
 group = "sozo.kintsugi"
-version = "0.1.0-SNAPSHOT"
+version = "0.2.0-SNAPSHOT"
 
 java {
   toolchain {
@@ -48,6 +49,19 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
-  api("sozo.plugin:sozo-plugin-api:0.1.0-SNAPSHOT")
+  api("sozo.plugin:sozo-plugin-api:0.2.0-SNAPSHOT")
   testImplementation("junit:junit:4.13.2")
+}
+
+publishing {
+  publications {
+    create<MavenPublication>("mavenJava") {
+      from(components["java"])
+      pom {
+        name.set("kintsugi")
+        description.set("Deterministic SNES ROM lifter, linker, patch/codec library, and mod packager.")
+        url.set("https://github.com/sylph-dev/sozo")
+      }
+    }
+  }
 }

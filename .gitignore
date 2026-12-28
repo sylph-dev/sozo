@@ -8,6 +8,7 @@ roms/
 *.state
 *.gstate
 *.bps
+*.ips
 *.sqlite
 *.sqlite3
 *.db

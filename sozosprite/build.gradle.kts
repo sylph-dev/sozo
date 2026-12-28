@@ -1,10 +1,11 @@
 plugins {
   id("java-library")
   id("application")
+  id("maven-publish")
 }
 
 group = "sozo.sozosprite"
-version = "0.1.0-SNAPSHOT"
+version = "0.2.0-SNAPSHOT"
 
 java {
   toolchain {
@@ -31,9 +32,22 @@ tasks.named<JavaCompile>("compileTestJava") {
 }
 
 dependencies {
-  api("sozo.plugin:sozo-plugin-api:0.1.0-SNAPSHOT")
-  api("sozo.kintsugi:kintsugi:0.1.0-SNAPSHOT")
+  api("sozo.plugin:sozo-plugin-api:0.2.0-SNAPSHOT")
+  api("sozo.kintsugi:kintsugi:0.2.0-SNAPSHOT")
   testImplementation("junit:junit:4.13.2")
+}
+
+publishing {
+  publications {
+    create<MavenPublication>("mavenJava") {
+      from(components["java"])
+      pom {
+        name.set("sozosprite")
+        description.set("Canonical SNES OAM metasprite IR, atlas packer, and sparse sprite patch toolchain.")
+        url.set("https://github.com/sylph-dev/sozo")
+      }
+    }
+  }
 }
 
 tasks.withType<Test>().configureEach {

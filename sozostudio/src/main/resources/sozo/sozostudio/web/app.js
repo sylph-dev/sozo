@@ -118,7 +118,7 @@ function switchTab(tab) {
 async function loadStatus() {
   const s = await apiGet("/api/status");
   state.status = s;
-  $("app-version").textContent = s.version || "0.1.0";
+  $("app-version").textContent = s.version || "0.2.0";
   const sp = s.studio_plugin || {};
   $("brand-name").textContent = (sp.studio_title || "SOZO STUDIO").toUpperCase();
   $("brand-subtitle").textContent = sp.subtitle || sp.game_id || "SNES Core";

@@ -1,9 +1,10 @@
 plugins {
   id("java-library")
+  id("maven-publish")
 }
 
 group = "sozo.luascript"
-version = "0.1.0-SNAPSHOT"
+version = "0.2.0-SNAPSHOT"
 
 java {
   toolchain {
@@ -32,7 +33,20 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
-  api("sozo.plugin:sozo-plugin-api:0.1.0-SNAPSHOT")
-  api("sozo.kintsugi:kintsugi:0.1.0-SNAPSHOT")
+  api("sozo.plugin:sozo-plugin-api:0.2.0-SNAPSHOT")
+  api("sozo.kintsugi:kintsugi:0.2.0-SNAPSHOT")
   testImplementation("junit:junit:4.13.2")
+}
+
+publishing {
+  publications {
+    create<MavenPublication>("mavenJava") {
+      from(components["java"])
+      pom {
+        name.set("luascript")
+        description.set("Game-agnostic Lua 5.3 scripting frontend, CFG emitter, and 65C816 mini-CPU toolkit.")
+        url.set("https://github.com/sylph-dev/sozo")
+      }
+    }
+  }
 }
