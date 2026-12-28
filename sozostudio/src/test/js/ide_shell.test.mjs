@@ -70,6 +70,13 @@ const resources = [
   { id: "missing", kind: "palette", paletteId: "pal_missing" },
   { id: "map", kind: "map" },
   { id: "script", kind: "lua", symbols: ["start"] },
+  { id: "tbl_data", kind: "data", label: "Items" },
+  { id: "tbl_stats", kind: "stats", label: "Metrics" },
+  { id: "tbl_plain", kind: "data", label: "Plain" },
+  { id: "bgm_01", kind: "audio", label: "Track 01" },
+  { id: "gal_01", kind: "data", label: "Sprite Sheet Gallery" },
+  { id: "spr_anim", kind: "sprite", label: "Animated Sprite" },
+  { id: "spr_static", kind: "sprite", label: "Static Sprite" },
 ];
 await reply("/api/ide/resources", { resources });
 
@@ -290,3 +297,255 @@ el('workbench').click();
 await detail('map', 'deferred');
 assert.match(mount().innerHTML, /deferred/);
 console.log('PASS: early workspace selection restores project layout without stealing focus');
+
+// Structured detail.table viewer on read-only data/stats resources (filtering, sorting, XSS, fallback).
+jump('tbl_data');
+await reply('/api/ide/resource?id=tbl_data', {
+  editable: false,
+  details: 'Summary <ok>',
+  originalImageUrl: '/img/orig.png',
+  imageUrl: '/img/cur.png',
+  text: 'RAW_SEARCH_ONLY_TEXT',
+  table: {
+    caption: 'Records <b>&</b> "all"',
+    columns: [
+      { key: 'id', label: 'ID', numeric: true },
+      'Name',
+      { key: 'hex', label: 'Addr <0>', align: 'center' },
+      { key: 'toString', label: 'Own', align: 'invalid' },
+    ],
+    rows: [
+      { id: 10, Name: 'item10', hex: '0x0010' },
+      { id: 2, Name: 'Item2', hex: '0x0002', toString: 'alpha' },
+      { id: 0, Name: '<img src=x onerror=1>', hex: '0x000a', toString: false },
+      { id: null, Name: 'beta', hex: '-0x10', toString: 0 },
+      { id: -5.5, Name: 'gamma', hex: '0x00FF', toString: '' },
+    ],
+  },
+});
+const tblHtml = mount().innerHTML;
+assert.match(tblHtml, /ide-fallback-wrap has-table/);
+assert.match(tblHtml, /Summary &lt;ok&gt;/);
+assert.match(tblHtml, /\/img\/orig\.png/);
+assert.match(tblHtml, /\/img\/cur\.png/);
+assert.doesNotMatch(tblHtml, /RAW_SEARCH_ONLY_TEXT/);
+assert.doesNotMatch(tblHtml, /ide-code-view/);
+assert.match(tblHtml, /Records &lt;b&gt;&amp;&lt;\/b&gt; &quot;all&quot;/);
+assert.match(tblHtml, /Addr &lt;0&gt;/);
+assert.match(tblHtml, /&lt;img src=x onerror=1&gt;/);
+assert.doesNotMatch(tblHtml, /<img src=x/);
+assert.doesNotMatch(tblHtml, /function toString/);
+assert.match(tblHtml, /class="align-right" data-col-idx="0" aria-sort="none"/);
+assert.match(tblHtml, /class="align-center" data-col-idx="2" aria-sort="none"/);
+assert.match(tblHtml, /class="align-left" data-col-idx="3" aria-sort="none"/);
+assert.match(tblHtml, /<td class="align-right is-num">0<\/td>/);
+assert.match(tblHtml, /<td class="align-left">false<\/td>/);
+assert.match(tblHtml, />5 rows<\/span>/);
+assert.equal(mount().listeners.click, undefined);
+assert.equal(mount().listeners.input, undefined);
+
+const tblView = mount().querySelector('.ide-table-view');
+const tblFilter = tblView.querySelector('.ide-table-filter');
+const tblCount = tblView.querySelector('.ide-table-count');
+const tblHead = tblView.querySelector('.ide-table-head');
+const tblBody = tblView.querySelector('.ide-table-body');
+const colCells = (idx) =>
+  [...tblBody.innerHTML.matchAll(/<tr>(.*?)<\/tr>/g)].map((r) =>
+    [...r[1].matchAll(/<td[^>]*>([^<]*)<\/td>/g)][idx]?.[1]
+  );
+
+// Numeric column sort: asc -> desc -> asc (null/empty stays last).
+tblHead.click({ sortCol: '0' });
+assert.equal(tblHead.querySelector('th[data-col-idx="0"]')['aria-sort'], 'ascending');
+assert.deepEqual(colCells(0), ['-5.5', '0', '2', '10', '']);
+tblHead.click({ sortCol: '0' });
+assert.equal(tblHead.querySelector('th[data-col-idx="0"]')['aria-sort'], 'descending');
+assert.deepEqual(colCells(0), ['10', '2', '0', '-5.5', '']);
+tblHead.click({ sortCol: '0' });
+assert.equal(tblHead.querySelector('th[data-col-idx="0"]')['aria-sort'], 'ascending');
+
+// Auto-numeric hex column sort (without numeric: true).
+tblHead.click({ sortCol: '2' });
+assert.equal(tblHead.querySelector('th[data-col-idx="0"]')['aria-sort'], 'none');
+assert.equal(tblHead.querySelector('th[data-col-idx="2"]')['aria-sort'], 'ascending');
+assert.deepEqual(colCells(2), ['-0x10', '0x0002', '0x000a', '0x0010', '0x00FF']);
+
+// Case-insensitive natural string sort.
+tblHead.click({ sortCol: '1' });
+assert.deepEqual(colCells(1), ['&lt;img src=x onerror=1&gt;', 'beta', 'gamma', 'Item2', 'item10']);
+
+// Live filter across all cells (no cross-cell false match) and count updates.
+tblFilter.value = '  ITEM ';
+tblFilter.listeners.input();
+assert.equal(tblCount.textContent, '2 / 5 rows');
+assert.deepEqual(colCells(1), ['Item2', 'item10']);
+tblFilter.value = 'item2 0x0002';
+tblFilter.listeners.input();
+assert.equal(tblCount.textContent, '0 / 5 rows');
+assert.match(tblBody.innerHTML, /No matching rows/);
+tblFilter.value = '';
+tblFilter.listeners.input();
+assert.equal(tblCount.textContent, '5 rows');
+
+// Stats kind with array rows and singular count.
+jump('tbl_stats');
+await reply('/api/ide/resource?id=tbl_stats', {
+  table: { columns: ['Key', { key: 'val', label: 'Value', numeric: true }], rows: [['Only', 42]] },
+});
+assert.match(mount().innerHTML, />1 row<\/span>/);
+assert.match(mount().innerHTML, /<td class="align-left">Only<\/td><td class="align-right is-num">42<\/td>/);
+
+// Without detail.table (or malformed table), preserve the exact <pre> fallback.
+jump('tbl_plain');
+await reply('/api/ide/resource?id=tbl_plain', { text: 'plain line', table: { columns: [] } });
+assert.match(mount().innerHTML, /<pre class="ide-code-view">plain line<\/pre>/);
+assert.doesNotMatch(mount().innerHTML, /ide-table-view/);
+console.log('PASS: detail.table viewer renders, filters, sorts, escapes and preserves <pre> fallback');
+
+// Inline detail.audio player (safe relative URLs, loop toggle, download link, escaping, composition).
+jump('bgm_01');
+await reply('/api/ide/resource?id=bgm_01', {
+  details: 'Looping <b>BGM</b>',
+  imageUrl: '/img/cover.png',
+  text: 'SEARCH_ONLY_AUDIO_TEXT',
+  audio: {
+    src: '/api/ide/audio?id=bgm_01&fmt=wav',
+    title: 'Theme <1> & "Intro"',
+    kind: 'bgm',
+    loop: true,
+    mime: 'audio/wav',
+    downloadUrl: '/api/ide/audio?id=bgm_01&fmt=spc',
+    downloadName: 'track_01 <demo>.spc',
+  },
+  gallery: [
+    { src: '/img/frame0.png', label: 'Frame 0' },
+  ],
+  table: { columns: ['Key', 'Value'], rows: [['Offset', '0x10000']] },
+});
+const audioHtml = mount().innerHTML;
+assert.match(audioHtml, /<section class="ide-audio-view"/);
+assert.match(audioHtml, /Theme &lt;1&gt; &amp; &quot;Intro&quot;/);
+assert.match(audioHtml, /class="ide-badge ide-audio-kind">bgm<\/span>/);
+assert.match(audioHtml, /<audio class="ide-audio-el" controls preload="metadata" loop>/);
+assert.match(audioHtml, /<source src="\/api\/ide\/audio\?id=bgm_01&amp;fmt=wav" type="audio\/wav">/);
+assert.match(audioHtml, /<input type="checkbox" class="ide-audio-loop" checked>/);
+assert.match(audioHtml, /<a class="ide-btn ide-audio-download" href="\/api\/ide\/audio\?id=bgm_01&amp;fmt=spc" download="track_01 &lt;demo&gt;\.spc">Download<\/a>/);
+assert.match(audioHtml, /\/img\/cover\.png/);
+assert.match(audioHtml, /Looping &lt;b&gt;BGM&lt;\/b&gt;/);
+assert.match(audioHtml, /<section class="ide-gallery-view"/);
+assert.match(audioHtml, /<section class="ide-table-view"/);
+assert.doesNotMatch(audioHtml, /SEARCH_ONLY_AUDIO_TEXT/);
+assert.doesNotMatch(audioHtml, /ide-code-view/);
+assert.equal(mount().listeners.change, undefined);
+assert.equal(mount().listeners.click, undefined);
+
+const audioView = mount().querySelector('.ide-audio-view');
+const audioEl = audioView.querySelector('.ide-audio-el');
+const loopInput = audioView.querySelector('.ide-audio-loop');
+assert.equal(audioEl.loop, true);
+assert.equal(loopInput.checked, true);
+loopInput.checked = false;
+loopInput.listeners.change();
+assert.equal(audioEl.loop, false);
+loopInput.checked = true;
+loopInput.listeners.change();
+assert.equal(audioEl.loop, true);
+
+// Reject unsafe audio.downloadUrl, path-traversal downloadName, and unsafe audio.src (preserving <pre>).
+jump('bgm_01');
+await reply('/api/ide/resource?id=bgm_01', {
+  audio: {
+    src: '/audio/ok.wav',
+    downloadUrl: '//evil.invalid/track.spc',
+    downloadName: '../bad.spc',
+    mime: 'bad/mime"onclick=1',
+  },
+});
+const safeAudioHtml = mount().innerHTML;
+assert.match(safeAudioHtml, /<source src="\/audio\/ok\.wav">/);
+assert.doesNotMatch(safeAudioHtml, /ide-audio-download/);
+assert.doesNotMatch(safeAudioHtml, /evil\.invalid/);
+assert.doesNotMatch(safeAudioHtml, /onclick=/);
+assert.equal(mount().querySelector('.ide-audio-view').querySelector('.ide-audio-el').loop, false);
+
+jump('bgm_01');
+await reply('/api/ide/resource?id=bgm_01', {
+  audio: { src: '/audio/ok.wav', downloadUrl: '/audio/ok.spc', downloadName: '../bad.spc' },
+});
+assert.match(mount().innerHTML, /href="\/audio\/ok\.spc" download>Download<\/a>/);
+
+for (const badSrc of [
+  'https://evil.invalid/a.wav',
+  '//evil.invalid/a.wav',
+  '/\\evil.invalid/a.wav',
+  'javascript:alert(1)',
+  'data:audio/wav;base64,AA==',
+  '/audio/has space.wav',
+  '/audio/ctrl\n.wav',
+  '/audio/nul\x00.wav',
+  '',
+]) {
+  jump('bgm_01');
+  await reply('/api/ide/resource?id=bgm_01', { text: 'FALLBACK_TEXT', audio: { src: badSrc } });
+  assert.doesNotMatch(mount().innerHTML, /ide-audio-view/, `rejected ${JSON.stringify(badSrc)}`);
+  assert.match(mount().innerHTML, /<pre class="ide-code-view">FALLBACK_TEXT<\/pre>/);
+}
+console.log('PASS: detail.audio player validates URLs, toggles loop, escapes, and composes cleanly');
+
+// Responsive detail.gallery grid (filtering unsafe URLs, escaping, click-to-open, fallback).
+jump('gal_01');
+await reply('/api/ide/resource?id=gal_01', {
+  details: 'Gallery summary',
+  text: 'SEARCH_ONLY_GALLERY_TEXT',
+  gallery: [
+    { src: '/img/a.png', label: 'Hero <1>', caption: '16x16 "idle"', id: 'spr_static' },
+    { src: '/img/b.png', caption: 'Static card' },
+    { src: '/img/c.png', label: 'Empty id', id: '' },
+    { src: '//evil.invalid/x.png', label: 'Blocked' },
+    { src: 'https://evil.invalid/y.png', label: 'Blocked2' },
+    { src: '/img/bad space.png', label: 'Blocked3' },
+  ],
+});
+const galHtml = mount().innerHTML;
+assert.match(galHtml, /<section class="ide-gallery-view"/);
+assert.equal((galHtml.match(/<figure class="ide-gallery-card">/g) || []).length, 3);
+assert.match(galHtml, /data-gallery-open="spr_static"/);
+assert.match(galHtml, /Hero &lt;1&gt;/);
+assert.match(galHtml, /16x16 &quot;idle&quot;/);
+assert.match(galHtml, /Static card/);
+assert.doesNotMatch(galHtml, /Blocked/);
+assert.doesNotMatch(galHtml, /evil\.invalid/);
+assert.doesNotMatch(galHtml, /SEARCH_ONLY_GALLERY_TEXT/);
+assert.doesNotMatch(galHtml, /ide-code-view/);
+assert.equal(mount().listeners.click, undefined);
+
+const galView = mount().querySelector('.ide-gallery-view');
+galView.click({});
+assert.equal(requests.length, 0);
+galView.click({ galleryOpen: 'spr_static' });
+await reply('/api/ide/resource?id=spr_static', { imageUrl: '/img/static.png' });
+assert.equal(el('sb-resource').textContent, 'spr_static');
+assert.match(mount().innerHTML, /\/img\/static\.png/);
+assert.doesNotMatch(mount().innerHTML, /No previewable content/);
+
+// All-unsafe or empty gallery does not suppress detail.text fallback.
+jump('gal_01');
+await reply('/api/ide/resource?id=gal_01', {
+  text: 'GALLERY_FALLBACK_TEXT',
+  gallery: [{ src: 'https://evil.invalid/only.png' }, { src: '/a\tb.png' }],
+});
+assert.doesNotMatch(mount().innerHTML, /ide-gallery-view/);
+assert.match(mount().innerHTML, /<pre class="ide-code-view">GALLERY_FALLBACK_TEXT<\/pre>/);
+console.log('PASS: detail.gallery renders safe items, escapes text, opens target id, and preserves fallback');
+
+// Sprite grid routing: kind === "sprite" with detail.grid mounts assist.js; without grid stays in fallback.
+jump('spr_anim');
+await reply('/api/ide/resource?id=spr_anim', {
+  id: 'spr_anim',
+  editable: false,
+  grid: { layer: 'frames', width: 1, height: 1, cells: [0], animations: [] },
+});
+assert.match(mount().textContent, /editable grid and revision are required/i);
+assert.doesNotMatch(mount().innerHTML, /ide-fallback-wrap/);
+assert.equal(requests.length, 0);
+console.log('PASS: kind === "sprite" with detail.grid routes to mountAssist while static sprites use fallback');

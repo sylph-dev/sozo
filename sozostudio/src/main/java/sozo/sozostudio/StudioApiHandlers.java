@@ -438,6 +438,7 @@ public final class StudioApiHandlers {
     SozoStudioPlugin studioPlugin = host.studioPlugin();
     JsonObject caps =
         JsonObject.builder()
+            .put("audio", p.audio())
             .put("map", p.map())
             .put("script", p.script())
             .put("sprite", p.sprite())

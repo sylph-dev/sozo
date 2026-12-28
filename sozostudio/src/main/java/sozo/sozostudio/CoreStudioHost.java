@@ -36,8 +36,32 @@ public final class CoreStudioHost {
       boolean sprite,
       boolean script,
       boolean text,
+      boolean audio,
       List<String> enabledCapabilities,
-      List<String> availablePlugins) {}
+      List<String> availablePlugins) {
+    public PluginSnapshot(
+        String id,
+        String displayName,
+        List<String> revisions,
+        boolean map,
+        boolean sprite,
+        boolean script,
+        boolean text,
+        List<String> enabledCapabilities,
+        List<String> availablePlugins) {
+      this(
+          id,
+          displayName,
+          revisions,
+          map,
+          sprite,
+          script,
+          text,
+          false,
+          enabledCapabilities,
+          availablePlugins);
+    }
+  }
 
   CoreStudioHost(SozoStudioServer.Config config) throws IOException {
     this(config, null);
@@ -118,6 +142,11 @@ public final class CoreStudioHost {
       }
     }
 
+    return snapshotFor(detected, availableIds);
+  }
+
+  static PluginSnapshot snapshotFor(Optional<SozoGamePlugin> detected, List<String> availableIds) {
+    List<String> available = Collections.unmodifiableList(new ArrayList<>(availableIds));
     if (detected.isEmpty()) {
       return new PluginSnapshot(
           "unknown",
@@ -127,8 +156,9 @@ public final class CoreStudioHost {
           false,
           false,
           false,
+          false,
           Collections.emptyList(),
-          Collections.unmodifiableList(availableIds));
+          available);
     }
 
     SozoGamePlugin plugin = detected.get();
@@ -136,11 +166,13 @@ public final class CoreStudioHost {
     boolean hasSprite = plugin.spriteAdapter().isPresent();
     boolean hasScript = plugin.scriptAdapter().isPresent();
     boolean hasText = plugin.textAdapter().isPresent();
+    boolean hasAudio = plugin.audioAdapter().isPresent();
     List<String> caps = new ArrayList<>();
     if (hasMap) caps.add("map");
     if (hasSprite) caps.add("sprite");
     if (hasScript) caps.add("script");
     if (hasText) caps.add("text");
+    if (hasAudio) caps.add("audio");
     return new PluginSnapshot(
         plugin.id(),
         plugin.displayName(),
@@ -149,7 +181,8 @@ public final class CoreStudioHost {
         hasSprite,
         hasScript,
         hasText,
+        hasAudio,
         Collections.unmodifiableList(caps),
-        Collections.unmodifiableList(availableIds));
+        available);
   }
 }

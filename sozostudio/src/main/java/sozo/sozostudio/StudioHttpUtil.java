@@ -9,8 +9,10 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Pattern;
 import sozo.kintsugi.json.JsonCanonical;
 import sozo.kintsugi.json.JsonNull;
@@ -73,6 +75,135 @@ public final class StudioHttpUtil {
     exchange.sendResponseHeaders(status, bytes.length);
     try (OutputStream os = exchange.getResponseBody()) {
       os.write(bytes);
+    }
+  }
+
+  /**
+   * Sends {@code data} with {@code Accept-Ranges: bytes} and RFC 9110 single-range {@code
+   * bytes=start-end} / {@code bytes=start-} / {@code bytes=-suffix} support for {@code GET} and
+   * {@code HEAD} requests (useful for seekable {@code <audio>} playback).
+   *
+   * <p>Missing, unsupported-unit, multi-range, or syntactically invalid {@code Range} headers fall
+   * back to {@code 200 OK} with the full payload; syntactically valid but unsatisfiable ranges
+   * respond with {@code 416 Range Not Satisfiable} and {@code Content-Range: bytes *&#47;total}.
+   */
+  public static void sendBytesWithRange(HttpExchange exchange, String contentType, byte[] data)
+      throws IOException {
+    Objects.requireNonNull(data, "data");
+    exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+    String method = exchange.getRequestMethod();
+    List<String> rangeHeaders = exchange.getRequestHeaders().get("Range");
+    if ((!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method))
+        || rangeHeaders == null
+        || rangeHeaders.size() != 1) {
+      sendSlice(exchange, 200, contentType, data, 0, data.length);
+      return;
+    }
+
+    String raw = rangeHeaders.get(0);
+    if (raw == null) {
+      sendSlice(exchange, 200, contentType, data, 0, data.length);
+      return;
+    }
+    String trimmed = raw.trim();
+    if (!trimmed.regionMatches(true, 0, "bytes=", 0, 6)) {
+      sendSlice(exchange, 200, contentType, data, 0, data.length);
+      return;
+    }
+    String spec = trimmed.substring(6).trim();
+    int dash = spec.indexOf('-');
+    if (spec.isEmpty() || spec.indexOf(',') >= 0 || dash < 0) {
+      sendSlice(exchange, 200, contentType, data, 0, data.length);
+      return;
+    }
+
+    String startStr = spec.substring(0, dash).trim();
+    String endStr = spec.substring(dash + 1).trim();
+    int total = data.length;
+    long start;
+    long end;
+    if (startStr.isEmpty() && endStr.isEmpty()) {
+      sendSlice(exchange, 200, contentType, data, 0, total);
+      return;
+    } else if (startStr.isEmpty()) {
+      long suffix = parseAsciiUnsignedLong(endStr);
+      if (suffix < 0) {
+        sendSlice(exchange, 200, contentType, data, 0, total);
+        return;
+      }
+      if (suffix == 0 || total == 0) {
+        sendRangeNotSatisfiable(exchange, total);
+        return;
+      }
+      start = Math.max(0L, total - suffix);
+      end = total - 1L;
+    } else if (endStr.isEmpty()) {
+      long s = parseAsciiUnsignedLong(startStr);
+      if (s < 0) {
+        sendSlice(exchange, 200, contentType, data, 0, total);
+        return;
+      }
+      if (s >= total) {
+        sendRangeNotSatisfiable(exchange, total);
+        return;
+      }
+      start = s;
+      end = total - 1L;
+    } else {
+      long s = parseAsciiUnsignedLong(startStr);
+      long e = parseAsciiUnsignedLong(endStr);
+      if (s < 0 || e < 0 || e < s) {
+        sendSlice(exchange, 200, contentType, data, 0, total);
+        return;
+      }
+      if (s >= total) {
+        sendRangeNotSatisfiable(exchange, total);
+        return;
+      }
+      start = s;
+      end = Math.min(e, total - 1L);
+    }
+
+    exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + total);
+    sendSlice(exchange, 206, contentType, data, (int) start, (int) (end - start + 1L));
+  }
+
+  private static void sendSlice(
+      HttpExchange exchange, int status, String contentType, byte[] data, int offset, int length)
+      throws IOException {
+    exchange.getResponseHeaders().set("Content-Type", contentType);
+    exchange.getResponseHeaders().set("Cache-Control", "no-store");
+    if ("HEAD".equalsIgnoreCase(exchange.getRequestMethod()) || length == 0) {
+      exchange.getResponseHeaders().set("Content-Length", Integer.toString(length));
+      exchange.sendResponseHeaders(status, -1);
+      return;
+    }
+    exchange.sendResponseHeaders(status, length);
+    try (OutputStream os = exchange.getResponseBody()) {
+      os.write(data, offset, length);
+    }
+  }
+
+  private static void sendRangeNotSatisfiable(HttpExchange exchange, int total) throws IOException {
+    exchange.getResponseHeaders().set("Content-Range", "bytes */" + total);
+    exchange.getResponseHeaders().set("Cache-Control", "no-store");
+    exchange.sendResponseHeaders(416, -1);
+  }
+
+  private static long parseAsciiUnsignedLong(String s) {
+    if (s.isEmpty()) {
+      return -1L;
+    }
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c < '0' || c > '9') {
+        return -1L;
+      }
+    }
+    try {
+      return Long.parseLong(s);
+    } catch (NumberFormatException overflow) {
+      return Long.MAX_VALUE;
     }
   }
 

@@ -73,6 +73,15 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
+function isSafeRelativeUrl(url) {
+  return (
+    typeof url === "string" &&
+    url.startsWith("/") &&
+    !url.startsWith("//") &&
+    !/[\u0000-\u0020\u007f-\u009f\s\\]/.test(url)
+  );
+}
+
 function notify(message, kind = "ok") {
   $("sb-message").textContent = message;
   const el = document.createElement("div");
@@ -679,7 +688,10 @@ async function openResource(id, line = null, opts = {}) {
       await mountGenericPaletteLab(mount, resource, current);
     } else if (kind === "save" || kind === "test") {
       cleanup = await mountPlay(mount, ctx);
-    } else if ((kind === "map" || kind === "room") && (detail.grid || detail.editable)) {
+    } else if (
+      ((kind === "map" || kind === "room") && (detail.grid || detail.editable)) ||
+      (kind === "sprite" && detail.grid)
+    ) {
       cleanup = await mountAssist(mount, ctx);
     } else if (
       kind === "lua" ||
@@ -705,12 +717,245 @@ async function openResource(id, line = null, opts = {}) {
   }
 }
 
+function normalizeTableColumn(col, idx) {
+  if (typeof col === "string") {
+    return { key: col, label: col, numeric: false, align: "left", idx };
+  }
+  const obj = col && typeof col === "object" ? col : {};
+  const key = obj.key != null ? String(obj.key) : String(idx);
+  const label = obj.label != null ? String(obj.label) : (obj.key != null ? String(obj.key) : "");
+  const numeric = Boolean(obj.numeric);
+  const rawAlign = typeof obj.align === "string" ? obj.align.trim().toLowerCase() : "";
+  const align = rawAlign === "left" || rawAlign === "right" || rawAlign === "center"
+    ? rawAlign
+    : (numeric ? "right" : "left");
+  return { key, label, numeric, align, idx };
+}
+
+function parseTableNumber(value) {
+  const s = value.trim();
+  if (!s) return null;
+  if (/^[+-]?0[xX][0-9a-fA-F]+$/.test(s)) {
+    const neg = s[0] === "-";
+    const hex = s[0] === "+" || s[0] === "-" ? s.slice(3) : s.slice(2);
+    const n = parseInt(hex, 16);
+    return Number.isFinite(n) ? (neg ? -n : n) : null;
+  }
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function compareTableEntries(a, b, col, dir) {
+  const av = a.cells[col.idx];
+  const bv = b.cells[col.idx];
+  const an = parseTableNumber(av);
+  const bn = parseTableNumber(bv);
+  let cmp = 0;
+  if (an !== null && bn !== null) {
+    cmp = an - bn;
+  } else if (col.numeric && (an !== null || bn !== null)) {
+    return an !== null ? -1 : 1;
+  } else {
+    cmp = av.localeCompare(bv, undefined, { numeric: true, sensitivity: "base" });
+  }
+  return cmp !== 0 ? cmp * dir : a.index - b.index;
+}
+
+function prepareTableView(table, resource) {
+  const columns = table.columns.map(normalizeTableColumn);
+  const entries = table.rows.map((row, index) => {
+    const isArr = Array.isArray(row);
+    const isObj = !isArr && row !== null && typeof row === "object";
+    const cells = columns.map((col) => {
+      const raw = isArr
+        ? row[col.idx]
+        : (isObj && Object.prototype.hasOwnProperty.call(row, col.key) ? row[col.key] : undefined);
+      return raw == null ? "" : String(raw);
+    });
+    return { index, cells, lowerCells: cells.map((c) => c.toLowerCase()) };
+  });
+  const caption = table.caption != null ? String(table.caption) : "";
+  const ariaLabel = caption || (resource && (resource.label || resource.id)) || "Data table";
+  const colSpan = Math.max(1, columns.length);
+  const total = entries.length;
+  const rowNoun = total === 1 ? "row" : "rows";
+  const formatCount = (shown, filtered) => (filtered ? `${shown} / ${total} ${rowNoun}` : `${total} ${rowNoun}`);
+  const renderBody = (visible, filtered) => {
+    if (!visible.length) {
+      const msg = filtered ? "No matching rows." : "No rows.";
+      return `<tr class="ide-table-empty-row"><td class="ide-table-empty" colspan="${colSpan}">${msg}</td></tr>`;
+    }
+    return visible
+      .map((entry) => {
+        const tds = columns
+          .map((col, i) => `<td class="align-${col.align}${col.numeric ? " is-num" : ""}">${esc(entry.cells[i])}</td>`)
+          .join("");
+        return `<tr>${tds}</tr>`;
+      })
+      .join("");
+  };
+  const headCells = columns
+    .map((col, i) =>
+      `<th scope="col" class="align-${col.align}" data-col-idx="${i}" aria-sort="none"><button type="button" class="ide-table-sort" data-sort-col="${i}">${esc(col.label)}<span class="ide-table-sort-ind" aria-hidden="true"></span></button></th>`
+    )
+    .join("");
+  const html =
+    `<section class="ide-table-view">` +
+    `<div class="ide-table-toolbar">` +
+    (caption ? `<span class="ide-table-caption">${esc(caption)}</span>` : "") +
+    `<input type="search" class="ide-input ide-table-filter" placeholder="Filter rows…" aria-label="Filter rows" autocomplete="off" spellcheck="false">` +
+    `<span class="ide-table-count" aria-live="polite">${esc(formatCount(total, false))}</span>` +
+    `</div>` +
+    `<div class="ide-table-scroll">` +
+    `<table class="ide-table" aria-label="${esc(ariaLabel)}">` +
+    `<thead class="ide-table-head"><tr>${headCells}</tr></thead>` +
+    `<tbody class="ide-table-body">${renderBody(entries, false)}</tbody>` +
+    `</table>` +
+    `</div>` +
+    `</section>`;
+  const bind = (root) => {
+    if (!root) return;
+    const filterInput = root.querySelector(".ide-table-filter");
+    const countEl = root.querySelector(".ide-table-count");
+    const thead = root.querySelector(".ide-table-head");
+    const tbody = root.querySelector(".ide-table-body");
+    let query = "";
+    let sortCol = -1;
+    let sortDir = 1;
+    const update = () => {
+      const filtered = query.length > 0;
+      let visible = filtered
+        ? entries.filter((entry) => entry.lowerCells.some((c) => c.includes(query)))
+        : entries;
+      if (sortCol >= 0 && sortCol < columns.length) {
+        const col = columns[sortCol];
+        visible = visible.slice().sort((a, b) => compareTableEntries(a, b, col, sortDir));
+      }
+      tbody.innerHTML = renderBody(visible, filtered);
+      countEl.textContent = formatCount(visible.length, filtered);
+    };
+    filterInput.addEventListener("input", () => {
+      query = (filterInput.value || "").trim().toLowerCase();
+      update();
+    });
+    thead.addEventListener("click", (ev) => {
+      const btn = ev.target?.closest?.("[data-sort-col]");
+      if (!btn) return;
+      const idx = Number(btn.dataset.sortCol);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= columns.length) return;
+      if (sortCol === idx) sortDir = -sortDir;
+      else { sortCol = idx; sortDir = 1; }
+      for (let i = 0; i < columns.length; i++) {
+        const th = thead.querySelector(`th[data-col-idx="${i}"]`);
+        if (th) th.setAttribute("aria-sort", i === sortCol ? (sortDir === 1 ? "ascending" : "descending") : "none");
+      }
+      update();
+    });
+  };
+  return { html, bind };
+}
+
+function prepareAudioView(audio, resource) {
+  if (!audio || typeof audio !== "object" || !isSafeRelativeUrl(audio.src)) return null;
+  const title = audio.title != null && String(audio.title) !== ""
+    ? String(audio.title)
+    : ((resource && (resource.label || resource.id)) || "");
+  const kind = typeof audio.kind === "string" ? audio.kind.trim() : "";
+  const loop = Boolean(audio.loop);
+  const rawMime = typeof audio.mime === "string" ? audio.mime.trim() : "";
+  const mime = rawMime && /^[\w.!#$&^+-]+\/[\w.!#$&^+-]+(?:\s*;[^\u0000-\u001f\u007f-\u009f"<>]*)?$/.test(rawMime)
+    ? rawMime
+    : "";
+  const downloadUrl = isSafeRelativeUrl(audio.downloadUrl) ? audio.downloadUrl : null;
+  const rawDownloadName = typeof audio.downloadName === "string" ? audio.downloadName.trim() : "";
+  const downloadName = rawDownloadName && !/[/\\\u0000-\u001f\u007f-\u009f]/.test(rawDownloadName)
+    ? rawDownloadName
+    : "";
+  const ariaLabel = title ? `Audio player: ${title}` : "Audio player";
+  const html =
+    `<section class="ide-audio-view" aria-label="${esc(ariaLabel)}">` +
+    `<div class="ide-audio-head">` +
+    `<div class="ide-audio-meta">` +
+    (title ? `<span class="ide-audio-title">${esc(title)}</span>` : "") +
+    (kind ? `<span class="ide-badge ide-audio-kind">${esc(kind)}</span>` : "") +
+    `</div>` +
+    `<div class="ide-audio-actions">` +
+    `<label class="ide-audio-loop-label"><input type="checkbox" class="ide-audio-loop"${loop ? " checked" : ""}> Loop</label>` +
+    (downloadUrl
+      ? `<a class="ide-btn ide-audio-download" href="${esc(downloadUrl)}"${downloadName ? ` download="${esc(downloadName)}"` : " download"}>Download</a>`
+      : "") +
+    `</div>` +
+    `</div>` +
+    `<audio class="ide-audio-el" controls preload="metadata"${loop ? " loop" : ""}>` +
+    `<source src="${esc(audio.src)}"${mime ? ` type="${esc(mime)}"` : ""}>` +
+    `</audio>` +
+    `</section>`;
+  const bind = (root) => {
+    if (!root) return;
+    const audioEl = root.querySelector(".ide-audio-el");
+    const loopInput = root.querySelector(".ide-audio-loop");
+    if (!audioEl || !loopInput) return;
+    audioEl.loop = loop;
+    loopInput.checked = loop;
+    loopInput.addEventListener("change", () => {
+      audioEl.loop = Boolean(loopInput.checked);
+    });
+  };
+  return { html, bind };
+}
+
+function prepareGalleryView(gallery, resource) {
+  if (!Array.isArray(gallery) || gallery.length === 0) return null;
+  const items = [];
+  for (const raw of gallery) {
+    if (!raw || typeof raw !== "object" || !isSafeRelativeUrl(raw.src)) continue;
+    const label = raw.label != null && String(raw.label) !== "" ? String(raw.label) : "";
+    const caption = raw.caption != null && String(raw.caption) !== "" ? String(raw.caption) : "";
+    const id = typeof raw.id === "string" && raw.id.length > 0 ? raw.id : "";
+    items.push({ src: raw.src, label, caption, id });
+  }
+  if (items.length === 0) return null;
+  const ariaLabel = (resource && (resource.label || resource.id)) || "Image gallery";
+  const cards = items
+    .map((item, idx) => {
+      const alt = item.label || item.caption || `Image ${idx + 1}`;
+      const img = `<img class="ide-gallery-img" src="${esc(item.src)}" alt="${esc(alt)}" loading="lazy">`;
+      const media = item.id
+        ? `<button type="button" class="ide-gallery-btn" data-gallery-open="${esc(item.id)}" aria-label="${esc(`Open ${item.label || item.id}`)}">${img}</button>`
+        : `<div class="ide-gallery-media">${img}</div>`;
+      const meta = item.label || item.caption
+        ? `<figcaption class="ide-gallery-meta">` +
+          (item.label ? `<span class="ide-gallery-label">${esc(item.label)}</span>` : "") +
+          (item.caption ? `<span class="ide-gallery-caption">${esc(item.caption)}</span>` : "") +
+          `</figcaption>`
+        : "";
+      return `<figure class="ide-gallery-card">${media}${meta}</figure>`;
+    })
+    .join("");
+  const html = `<section class="ide-gallery-view" aria-label="${esc(ariaLabel)}">${cards}</section>`;
+  const bind = (root) => {
+    if (!root) return;
+    root.addEventListener("click", (ev) => {
+      const btn = ev.target?.closest?.("[data-gallery-open]");
+      const targetId = btn?.dataset?.galleryOpen;
+      if (typeof targetId === "string" && targetId.length > 0) {
+        openResource(targetId);
+      }
+    });
+  };
+  return { html, bind };
+}
+
 function renderFallbackView(container, resource, detail, errorMsg = null) {
   const parts = [];
   if (errorMsg) {
     parts.push(`<div class="ide-ins-text" style="border-color:var(--warn)">Fallback viewer (${esc(errorMsg)})</div>`);
   }
-  if (detail.imageUrl || detail.originalImageUrl) {
+  const hasImage = Boolean(detail && (detail.imageUrl || detail.originalImageUrl));
+  if (hasImage) {
     parts.push(`<div class="ide-img-compare">`);
     if (detail.originalImageUrl) {
       parts.push(`<figure class="ide-img-card"><figcaption>Original</figcaption><img src="${esc(detail.originalImageUrl)}" alt="Original"></figure>`);
@@ -720,14 +965,29 @@ function renderFallbackView(container, resource, detail, errorMsg = null) {
     }
     parts.push(`</div>`);
   }
-  if (typeof detail.text === "string") {
+  const audioView = detail ? prepareAudioView(detail.audio, resource) : null;
+  const galleryView = detail ? prepareGalleryView(detail.gallery, resource) : null;
+  const tableView = detail && detail.table && Array.isArray(detail.table.columns) && Array.isArray(detail.table.rows)
+    ? prepareTableView(detail.table, resource)
+    : null;
+  if (audioView || galleryView || tableView) {
+    if (audioView) parts.push(audioView.html);
+    if (detail.details) {
+      parts.push(`<div class="ide-ins-text">${esc(detail.details)}</div>`);
+    }
+    if (galleryView) parts.push(galleryView.html);
+    if (tableView) parts.push(tableView.html);
+  } else if (detail && typeof detail.text === "string") {
     parts.push(`<pre class="ide-code-view">${esc(detail.text)}</pre>`);
-  } else if (detail.details) {
+  } else if (detail && detail.details) {
     parts.push(`<div class="ide-ins-text">${esc(detail.details)}</div>`);
-  } else {
+  } else if (!hasImage) {
     parts.push(`<div class="ide-empty"><p>No previewable content for ${esc(resource.label || resource.id)}.</p></div>`);
   }
-  container.innerHTML = `<div class="ide-fallback-wrap">${parts.join("")}</div>`;
+  container.innerHTML = `<div class="ide-fallback-wrap${tableView ? " has-table" : ""}">${parts.join("")}</div>`;
+  if (audioView) audioView.bind(container.querySelector(".ide-audio-view"));
+  if (galleryView) galleryView.bind(container.querySelector(".ide-gallery-view"));
+  if (tableView) tableView.bind(container.querySelector(".ide-table-view"));
 }
 
 function closeTab(id) {
