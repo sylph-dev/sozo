@@ -94,6 +94,7 @@ export function mountAssist(container, ctx) {
   let token = null;
   let animations = [], timer;
   let objects = [], brushes = [];
+  let tileset = null;
   const selected = () => objects.find(o => o.id === ui.object.value);
   const at = (x, y) => g.cells[y * w + x];
   const say = (t) => { q("[role=status]").textContent = t; };
@@ -113,6 +114,21 @@ export function mountAssist(container, ctx) {
       }
     }
     return cells;
+  }
+
+  function drawTile(ctx2d, tileId, gx, gy) {
+    if (!tileset?.img?.naturalWidth) return false;
+    const localId = tileId - tileset.firstId;
+    if (localId < 0) return false;
+    const ts = tileset.tileSize;
+    const cols = tileset.columns || Math.floor(tileset.img.naturalWidth / ts);
+    if (cols <= 0) return false;
+    const rows = tileset.img.naturalHeight ? Math.floor(tileset.img.naturalHeight / ts) : 0;
+    if (rows > 0 && localId >= cols * rows) return false;
+    const sx = (localId % cols) * ts;
+    const sy = Math.floor(localId / cols) * ts;
+    ctx2d.drawImage(tileset.img, sx, sy, ts, ts, gx * scale, gy * scale, scale, scale);
+    return true;
   }
 
   function draw() {
@@ -154,8 +170,18 @@ export function mountAssist(container, ctx) {
         p.strokeRect(...rect({ ...active, ...move }));
       }
     }
-    p.fillStyle = "#ffb300bb";
-    for (const { x, y } of changes) p.fillRect(x * scale, y * scale, scale, scale);
+    for (const { x, y, after } of changes) {
+      if (drawTile(p, after, x, y)) {
+        p.fillStyle = "#ffb30055";
+        p.fillRect(x * scale, y * scale, scale, scale);
+        p.strokeStyle = "#ffb300";
+        p.lineWidth = 1;
+        p.strokeRect(x * scale, y * scale, scale, scale);
+      } else {
+        p.fillStyle = "#ffb300bb";
+        p.fillRect(x * scale, y * scale, scale, scale);
+      }
+    }
     if (!active || tool.value !== "select") {
       p.strokeStyle = "#ffffff";
       p.lineWidth = 2;
@@ -238,13 +264,34 @@ export function mountAssist(container, ctx) {
     }));
     animate.parentElement.hidden = !animations.length;
     animate.parentElement.title = animations.map(a => a.label).join(", ");
+    tileset = null;
     if (background) {
       background.imageSmoothingEnabled = false;
       g.cells.forEach((v, i) => {
         background.fillStyle = `hsl(${(v * 137.5) % 360} 45% 36%)`;
         background.fillRect((i % w) * scale, Math.floor(i / w) * scale, scale, scale);
       });
-      loadImage(d.imageUrl, img => background.drawImage(img, 0, 0, c.width, c.height));
+      const tsObj = g.tileset && typeof g.tileset === "object" ? g.tileset : null;
+      const tsUrl = tsObj?.url || g.tilesetUrl || d.tilesetUrl || null;
+      const tsTileSize = Math.max(1, Number(tsObj?.tileSize ?? g.tileSize) || 16);
+      const tsCols = Math.max(0, Number(tsObj?.columns ?? g.tilesetColumns) || 0);
+      const tsFirstId = Number(tsObj?.firstId ?? g.tileFirstId) || 0;
+      if (tsUrl) {
+        loadImage(tsUrl, (img) => {
+          tileset = { img, tileSize: tsTileSize, columns: tsCols, firstId: tsFirstId };
+          background.imageSmoothingEnabled = false;
+          g.cells.forEach((v, i) => {
+            drawTile(background, v, i % w, Math.floor(i / w));
+          });
+        });
+      }
+      const previewUrl = d.imageUrl || g.imageUrl || g.previewUrl || null;
+      if (previewUrl) {
+        loadImage(previewUrl, (img) => {
+          background.imageSmoothingEnabled = false;
+          background.drawImage(img, 0, 0, c.width, c.height);
+        });
+      }
     }
     reset();
     playback();

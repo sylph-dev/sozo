@@ -4,6 +4,7 @@
 const suites = new Map();
 
 export const MAX_ROM_UPLOAD_BYTES = 16 * 1024 * 1024;
+export const MAX_PATCH_UPLOAD_BYTES = 4 * 1024 * 1024;
 export const ROM_RELOAD_MODES = new Set(["keep_state", "load_state", "cold_boot"]);
 
 export function romSwapEndpoint(target = "a") {
@@ -12,6 +13,33 @@ export function romSwapEndpoint(target = "a") {
 
 export function sylphToolEndpoint(target = "a") {
   return target === "b" ? "/api/sylph-b/tool" : "/api/sylph/tool";
+}
+
+export async function postSylphSyncState(
+  post,
+  from,
+  to,
+  { allowRomMismatch = true, alignPause = true } = {}
+) {
+  const r = await post("/api/sylph/sync-state", {
+    from,
+    to,
+    allow_rom_mismatch: Boolean(allowRomMismatch),
+    align_pause: Boolean(alignPause),
+  });
+  if (r?.ok === false) {
+    throw new Error(r.error || "State sync failed");
+  }
+  return r;
+}
+
+export function formatSyncStateStatus(res, from, to) {
+  const f = String(res?.from || from).toUpperCase();
+  const t = String(res?.to || to).toUpperCase();
+  let text = `Synced state ${f} → ${t}`;
+  if (res?.frame != null) text += ` · frame ${res.frame}`;
+  if (res?.pause_aligned) text += " (paused)";
+  return text;
 }
 
 export function formatRomSwapStatus(res, fallbackMode = "keep_state") {
@@ -28,7 +56,7 @@ export function formatRomSwapStatus(res, fallbackMode = "keep_state") {
 
 export function sanitizeRomHeaderName(rawName) {
   const trimmed = String(rawName || "").trim();
-  const match = /^(.*?)(\.(?:sfc|smc))$/i.exec(trimmed);
+  const match = /^(.*?)(\.(?:sfc|smc|bps|ips))$/i.exec(trimmed);
   if (!match || !match[1]) return null;
   const ext = match[2].toLowerCase();
   let stem = match[1].replace(/[^A-Za-z0-9._-]/g, "_").replace(/\.{2,}/g, "_");
@@ -55,15 +83,19 @@ export async function postRomBinarySwap(
   }
   const safeName = sanitizeRomHeaderName(file?.name);
   if (!safeName) {
-    throw new Error("Choose a .sfc or .smc ROM file");
+    throw new Error("Choose a .sfc, .smc, .bps, or .ips file");
   }
+  const isPatch = /\.(?:bps|ips)$/i.test(safeName);
+  const maxBytes = isPatch ? MAX_PATCH_UPLOAD_BYTES : MAX_ROM_UPLOAD_BYTES;
+  const limitLabel = isPatch ? "4 MiB" : "16 MiB";
+  const kindLabel = isPatch ? "Patch" : "ROM";
   if (typeof file?.size === "number") {
-    if (file.size <= 0) throw new Error("ROM file is empty");
-    if (file.size > MAX_ROM_UPLOAD_BYTES) throw new Error("ROM file exceeds 16 MiB limit");
+    if (file.size <= 0) throw new Error(`${kindLabel} file is empty`);
+    if (file.size > maxBytes) throw new Error(`${kindLabel} file exceeds ${limitLabel} limit`);
   }
   const bytes = await file.arrayBuffer();
-  if (!bytes || bytes.byteLength === 0) throw new Error("ROM file is empty");
-  if (bytes.byteLength > MAX_ROM_UPLOAD_BYTES) throw new Error("ROM file exceeds 16 MiB limit");
+  if (!bytes || bytes.byteLength === 0) throw new Error(`${kindLabel} file is empty`);
+  if (bytes.byteLength > maxBytes) throw new Error(`${kindLabel} file exceeds ${limitLabel} limit`);
   const headers = {
     "Content-Type": "application/octet-stream",
     "X-Sylph-Rom-Name": safeName,
@@ -405,6 +437,7 @@ export async function mountPlay(container, ctx) {
   };
   const syncFrameA = () => syncFrame("a");
 
+  let romAllowMismatch = null;
   const playBar = add(controls, "div");
   if (a) {
     button(
@@ -439,6 +472,38 @@ export async function mountPlay(container, ctx) {
       },
       { blurAfter: true }
     );
+  }
+  if (a && b) {
+    const syncAbBtn = button(
+      playBar,
+      "Sync A → B",
+      async () => {
+        const r = await postSylphSyncState((u, p) => ctx.post(u, p), "a", "b", {
+          allowRomMismatch: romAllowMismatch ? Boolean(romAllowMismatch.checked) : true,
+          alignPause: true,
+        });
+        syncFrame("a");
+        syncFrame("b");
+        return formatSyncStateStatus(r, "a", "b");
+      },
+      { blurAfter: true }
+    );
+    syncAbBtn.setAttribute("data-role", "sync-ab-btn");
+    const syncBaBtn = button(
+      playBar,
+      "Sync B → A",
+      async () => {
+        const r = await postSylphSyncState((u, p) => ctx.post(u, p), "b", "a", {
+          allowRomMismatch: romAllowMismatch ? Boolean(romAllowMismatch.checked) : true,
+          alignPause: true,
+        });
+        syncFrame("a");
+        syncFrame("b");
+        return formatSyncStateStatus(r, "b", "a");
+      },
+      { blurAfter: true }
+    );
+    syncBaBtn.setAttribute("data-role", "sync-ba-btn");
   }
 
   if (a) {
@@ -534,7 +599,7 @@ export async function mountPlay(container, ctx) {
 
   const romMismatchWrap = add(romStrip, "label");
   romMismatchWrap.className = "ide-play-check";
-  const romAllowMismatch = add(romMismatchWrap, "input");
+  romAllowMismatch = add(romMismatchWrap, "input");
   romAllowMismatch.type = "checkbox";
   romAllowMismatch.checked = true;
   romAllowMismatch.setAttribute("data-role", "rom-allow-mismatch");
@@ -612,14 +677,14 @@ export async function mountPlay(container, ctx) {
 
   const romFileInput = add(romStrip, "input");
   romFileInput.type = "file";
-  romFileInput.accept = ".sfc,.smc";
+  romFileInput.accept = ".sfc,.smc,.bps,.ips";
   romFileInput.className = "ide-play-file-input";
   romFileInput.setAttribute("data-role", "rom-file-input");
-  romFileInput.setAttribute("aria-label", "Choose .sfc or .smc ROM file");
+  romFileInput.setAttribute("aria-label", "Choose .sfc, .smc, .bps, or .ips file");
   romFileInput.hidden = true;
   romFileInput.tabIndex = -1;
 
-  const swapBtn = add(romStrip, "button", "Swap .sfc/.smc…");
+  const swapBtn = add(romStrip, "button", "Swap ROM/Patch…");
   swapBtn.type = "button";
   swapBtn.setAttribute("data-role", "rom-swap-btn");
   swapBtn.onclick = () => {
@@ -735,13 +800,31 @@ export async function mountPlay(container, ctx) {
     return "Restored " + slot + " (paused — click Resume A to continue playing)";
   });
 
+  let loadReplays = null;
   if (s.safe_sylph_tools.includes("sylph_sim")) {
     const key = JSON.stringify([s.plugin_id, s.project_dir, s.sylph_url]);
     if (!suites.has(key)) suites.set(key, { cases: [], history: [] });
     const { cases, history } = suites.get(key);
+    let replayPersisted = false;
+    let replayRevision = "";
+
+    const makeCaseId = (rawTitle) => {
+      const cleaned = String(rawTitle || "")
+        .trim()
+        .replace(/[/\\\x00-\x1F\x7F]+/g, "_");
+      return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "case_" + Date.now();
+    };
+    const normalizeCase = (c) => ({
+      id: c.id || makeCaseId(c.title),
+      title: c.title,
+      slot: c.slot,
+      timeline: c.timeline,
+      expected: c.expected,
+      allowRomMismatch: Boolean(c.allowRomMismatch),
+    });
 
     add(controls, "h3", "Isolated Replay Tests · A (never commits)");
-    add(
+    const replayNote = add(
       controls,
       "p",
       "Capture from a named checkpoint before editing. Runs compare start hash → frames → end hash on isolated branches (commit=none)."
@@ -751,14 +834,91 @@ export async function mountPlay(container, ctx) {
     const input = field(row, "Timeline");
     input.placeholder = "A*4, -*30";
     const list = add(controls, "section");
-    add(controls, "h3", "Recent results");
+    const histHeader = add(controls, "div");
+    add(histHeader, "h3", "Recent results");
     const log = add(controls, "ol");
+    let clearHistoryBtn = null;
 
     const simulate = (t) =>
       runIsolatedReplay((url, body) => ctx.post(url, body), t.slot, t.timeline, allowMismatch.checked);
 
+    function draw() {
+      list.replaceChildren();
+      log.replaceChildren();
+      for (const t of cases) {
+        const item = add(list, "article");
+        add(item, "strong", t.title + " · " + t.slot + " · " + t.timeline);
+        add(item, "code", t.expected);
+        button(item, "Run", () => run([t]));
+        button(item, "Remove", async () => {
+          if (replayPersisted) {
+            await persistReplay({ deleteCase: t.id });
+            return "Removed " + t.title;
+          }
+          const idx = cases.indexOf(t);
+          if (idx >= 0) cases.splice(idx, 1);
+          draw();
+          return "Removed " + t.title;
+        });
+      }
+      for (const h of history) {
+        const li = add(log, "li", h.status + " · " + (h.text || h.actual || ""));
+        li.dataset.status = h.status;
+      }
+      if (clearHistoryBtn) {
+        clearHistoryBtn.disabled = history.length === 0;
+      }
+    }
+
+    const applySnapshot = (snap) => {
+      if (closed) return;
+      replayPersisted = true;
+      replayRevision = snap.revision;
+      cases.splice(0, cases.length, ...snap.cases.map(normalizeCase));
+      history.splice(0, history.length, ...snap.history.slice(0, 200));
+      replayNote.textContent =
+        "Capture from a named checkpoint before editing. Saved under .sozo/replays/ (isolated branches, commit=none).";
+      draw();
+    };
+
+    loadReplays = async () => {
+      try {
+        const snap = await ctx.get("/api/replays");
+        if (
+          snap &&
+          typeof snap.revision === "string" &&
+          Array.isArray(snap.cases) &&
+          Array.isArray(snap.history)
+        ) {
+          applySnapshot(snap);
+        }
+      } catch {
+        // Offline or server without /api/replays: retain in-memory fallback.
+        replayPersisted = false;
+      }
+    };
+
+    const persistReplay = async (mutation) => {
+      try {
+        const snap = await ctx.post("/api/replays", { revision: replayRevision, ...mutation });
+        applySnapshot(snap);
+      } catch (e) {
+        if (e?.status === 409) {
+          const cur = e.payload?.current;
+          if (cur && typeof cur.revision === "string" && Array.isArray(cur.cases) && Array.isArray(cur.history)) {
+            applySnapshot(cur);
+          } else {
+            await loadReplays();
+          }
+          throw new Error("Replay suite changed elsewhere; reloaded latest snapshot — please retry.");
+        }
+        throw e;
+      }
+    };
+
     async function run(group) {
       let passed = 0;
+      const newEntries = [];
       for (const t of group) {
         if (closed) break;
         let actual;
@@ -771,8 +931,15 @@ export async function mountPlay(container, ctx) {
           status = "ERROR";
         }
         if (status === "PASS") passed++;
-        history.unshift({
+        const entry = {
+          caseId: t.id,
+          title: t.title,
+          slot: t.slot,
+          timeline: t.timeline,
+          expected: t.expected,
+          actual,
           status,
+          timestamp: new Date().toISOString(),
           text:
             new Date().toLocaleTimeString() +
             " · " +
@@ -785,46 +952,60 @@ export async function mountPlay(container, ctx) {
             t.expected +
             "\nActual: " +
             actual,
-        });
-        history.splice(50);
+        };
+        newEntries.unshift(entry);
+        history.unshift(entry);
+        history.splice(200);
         draw();
+      }
+      if (replayPersisted && newEntries.length && !closed) {
+        try {
+          await persistReplay({ appendHistory: newEntries.slice(0, 50) });
+        } catch (e) {
+          return passed + " / " + group.length + " passed (" + e.message + ")";
+        }
       }
       return passed + " / " + group.length + " passed";
     }
 
-    function draw() {
-      list.replaceChildren();
-      log.replaceChildren();
-      for (const t of cases) {
-        const item = add(list, "article");
-        add(item, "strong", t.title + " · " + t.slot + " · " + t.timeline);
-        add(item, "code", t.expected);
-        button(item, "Run", () => run([t]));
-        button(item, "Remove", () => {
-          cases.splice(cases.indexOf(t), 1);
-          draw();
-        });
-      }
-      for (const h of history) {
-        const li = add(log, "li", h.status + " · " + h.text);
-        li.dataset.status = h.status;
-      }
-    }
-
     button(row, "Capture baseline", async () => {
-      const t = { title: title.value.trim(), timeline: input.value.trim(), slot: slots.value };
+      const cleanTitle = title.value.trim();
+      const t = {
+        id: makeCaseId(cleanTitle),
+        title: cleanTitle,
+        timeline: input.value.trim(),
+        slot: slots.value,
+        allowRomMismatch: Boolean(allowMismatch.checked),
+      };
       if (!t.slot || !t.title || !t.timeline) {
         throw new Error("Choose a slot and enter a test name and timeline");
       }
-      if (cases.some((x) => x.title === t.title)) throw new Error("Choose a unique test name");
+      if (cases.some((x) => x.title === t.title || x.id === t.id)) {
+        throw new Error("Choose a unique test name");
+      }
       t.expected = await simulate(t);
       if (!closed) {
-        cases.push(t);
-        draw();
+        if (replayPersisted) {
+          await persistReplay({ case: t });
+        } else {
+          cases.push(t);
+          draw();
+        }
       }
       return "Baseline captured; run to verify";
     });
     button(row, "Run all", () => (cases.length ? run([...cases]) : "Capture a baseline first"));
+    clearHistoryBtn = button(histHeader, "Clear history", async () => {
+      if (!history.length) return "History already empty";
+      if (replayPersisted) {
+        await persistReplay({ clearHistory: true });
+      } else {
+        history.length = 0;
+        draw();
+      }
+      return "Cleared run history";
+    });
+    clearHistoryBtn.setAttribute("data-role", "replay-clear-history");
     draw();
   } else {
     add(controls, "p", "Replay simulation is unavailable.");
@@ -833,6 +1014,9 @@ export async function mountPlay(container, ctx) {
   controls.disabled = true;
   try {
     await refresh();
+    if (loadReplays) {
+      await loadReplays();
+    }
   } catch (e) {
     message.textContent = e.message;
   } finally {

@@ -212,3 +212,80 @@ test('history retains at most 100 approved steps', async t => {
   assert.equal(ui.undo.disabled, true);
   assert.equal(ui.redo.disabled, false);
 });
+
+test('renders tileset atlas artwork underneath overlays and previews proposed target tiles', t => {
+  const draws = [];
+  const fills = [];
+  const images = [];
+  const control = () => ({
+    value: '', style: {}, parentElement: {},
+    replaceChildren(...options) { this.value = options[0]?.value ?? ''; },
+  });
+  const context = {
+    drawImage(...args) { draws.push(args); },
+    fillRect(...args) { fills.push({ style: this.fillStyle, args }); },
+    strokeRect() {}, beginPath() {}, rect() {}, fill() {},
+  };
+  const canvas = {
+    ...control(), getContext: () => context, setPointerCapture() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 32, height: 16 }),
+    clientWidth: 32, clientHeight: 16,
+  };
+  const view = { scrollLeft: 0, scrollTop: 0, clientWidth: 32, clientHeight: 16 };
+  const els = { canvas, '.mapAssist-scroll': view, '[role=status]': control(), fieldset: control(), output: control(), pre: control() };
+  const ui = {};
+  const root = {
+    querySelector: s => els[s], remove() {},
+    querySelectorAll(s) {
+      if (s === 'textarea') return [control(), control(), control()];
+      for (const [, map] of this.innerHTML.matchAll(/data-map="(\w+)"/g)) ui[map] = { ...control(), dataset: { map } };
+      ui.frame.value = 'none';
+      return Object.values(ui);
+    },
+  };
+  globalThis.document = { createElement: name => name === 'section' ? root : { getContext: () => context } };
+  globalThis.Option = class { constructor(_, value) { this.value = String(value); } };
+  globalThis.location = new URL('https://local.invalid/');
+  globalThis.Image = class {
+    constructor() { images.push(this); }
+    set src(value) { this._src = value; }
+    get src() { return this._src; }
+  };
+  t.after(() => {
+    for (const k of ['document', 'Option', 'location', 'Image']) delete globalThis[k];
+  });
+
+  const detail = {
+    id: 'm1', revision: 1, editable: true,
+    grid: {
+      layer: 'bg1', width: 2, height: 1, cells: [0, 1], tileSize: 16,
+      tilesetUrl: '/tiles/atlas.png',
+      previewUrl: 'https://evil.invalid/blocked.png',
+      brushes: [{ tile: 1, label: 'Floor' }],
+    },
+  };
+  const container = new EventTarget();
+  container.replaceChildren = () => {};
+  const cleanup = mountAssist(container, { resource: { id: 'm1' }, detail, markDirty() {} });
+
+  // Cross-origin previewUrl is rejected; same-origin tilesetUrl is requested
+  assert.equal(images.length, 1);
+  assert.equal(images[0].src, 'https://local.invalid/tiles/atlas.png');
+
+  // Before atlas finishes loading, staged diff falls back to solid amber fill
+  ui.tool.value = 'brush'; ui.tool.onchange();
+  ui.brush.value = '1';
+  canvas.onkeydown({ key: 'Enter', preventDefault() {} });
+  assert.ok(fills.some(f => f.style === '#ffb300bb'));
+
+  // Once atlas loads, 9-arg cropped tile draws populate base and proposed tile preview (sx=16 for tile 1)
+  draws.length = 0;
+  fills.length = 0;
+  images[0].naturalWidth = 32;
+  images[0].naturalHeight = 16;
+  images[0].onload();
+  assert.ok(draws.some(a => a.length === 9 && a[0] === images[0] && a[1] === 16 && a[5] === 0));
+  assert.ok(fills.some(f => f.style === '#ffb30055'));
+
+  cleanup();
+});

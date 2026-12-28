@@ -1,5 +1,6 @@
 package sozo.sozostudio;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -27,6 +28,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import sozo.kintsugi.bps.BpsCodec;
+import sozo.kintsugi.codec.png.IndexedPng;
+import sozo.kintsugi.ips.IpsCodec;
 import sozo.kintsugi.json.JsonArray;
 import sozo.kintsugi.json.JsonObject;
 import sozo.kintsugi.json.JsonParser;
@@ -186,7 +190,12 @@ public final class CoreStudioServerTest {
         assertEquals(200, pokeResp.statusCode());
         assertTrue(
             logB.stream()
-                .anyMatch(s -> s.contains("pwd=sylph") && s.contains("\"sylph_mem\"") && s.contains("\"cgram\"")));
+                .anyMatch(
+                    s ->
+                        s.contains("pwd=sylph")
+                            && s.contains("\"sylph_poke\"")
+                            && s.contains("\"cgram\"")
+                            && s.contains("\"address\":32")));
 
         // 4. Unsafe Sylph tool & arbitrary file operations blocked with 403; named save/load allowed
         HttpResponse<String> blocked =
@@ -852,6 +861,452 @@ public final class CoreStudioServerTest {
     } finally {
       mockA.stop(0);
       mockB.stop(0);
+    }
+  }
+
+  @Test
+  public void replayStorePersistenceRevisionConflictAndValidation() throws Exception {
+    Path projectDir = tempFolder.newFolder("replay-proj").toPath();
+    Path baseRom = projectDir.resolve("base.sfc");
+    Files.write(baseRom, new byte[0x8000]);
+    SozoStudioServer.Config cfg =
+        SozoStudioServer.Config.forProject(projectDir).withPort(0).withBaseRomPath(baseRom);
+    HttpClient client = HttpClient.newHttpClient();
+
+    String revAfterHistory;
+    try (SozoStudioServer server = new SozoStudioServer(cfg)) {
+      server.start();
+      String url = server.baseUrl() + "/api/replays";
+
+      HttpResponse<String> r0 =
+          client.send(
+              HttpRequest.newBuilder(URI.create(url)).GET().build(),
+              HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      assertEquals(200, r0.statusCode());
+      JsonObject s0 = JsonParser.parseObject(r0.body());
+      assertEquals(0, s0.getArray("cases").size());
+      assertEquals(0, s0.getArray("history").size());
+      String rev0 = s0.getString("revision");
+
+      // Wrong Content-Type rejected
+      assertEquals(
+          415,
+          client
+              .send(
+                  HttpRequest.newBuilder(URI.create(url))
+                      .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                      .build(),
+                  HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+              .statusCode());
+
+      // Save replay case
+      String addCase =
+          "{\"revision\":\""
+              + rev0
+              + "\",\"case\":{\"id\":\"intro_jump\",\"title\":\"Intro jump\",\"slot\":\"s1\","
+              + "\"timeline\":\"A*4, -*10\",\"expected\":\"h0 -> 14 -> h1\",\"allowRomMismatch\":false}}";
+      HttpResponse<String> r1 =
+          client.send(
+              HttpRequest.newBuilder(URI.create(url))
+                  .header("Content-Type", "application/json")
+                  .POST(HttpRequest.BodyPublishers.ofString(addCase, StandardCharsets.UTF_8))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      assertEquals(200, r1.statusCode());
+      JsonObject s1 = JsonParser.parseObject(r1.body());
+      assertEquals(1, s1.getArray("cases").size());
+      String rev1 = s1.getString("revision");
+      assertFalse(rev0.equals(rev1));
+
+      // Stale revision -> 409 Conflict with current snapshot
+      HttpResponse<String> conflict =
+          client.send(
+              HttpRequest.newBuilder(URI.create(url))
+                  .header("Content-Type", "application/json")
+                  .POST(HttpRequest.BodyPublishers.ofString(addCase, StandardCharsets.UTF_8))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      assertEquals(409, conflict.statusCode());
+      JsonObject conflictJson = JsonParser.parseObject(conflict.body());
+      assertEquals(rev1, conflictJson.getObject("current").getString("revision"));
+
+      // Append run history and verify bounded trimming to ReplayStore.MAX_HISTORY (200)
+      String curRev = rev1;
+      for (int batch = 0; batch < 5; batch++) {
+        StringBuilder items = new StringBuilder();
+        for (int i = 0; i < 50; i++) {
+          if (i > 0) items.append(',');
+          items
+              .append("{\"status\":\"PASS\",\"caseId\":\"intro_jump\",\"text\":\"run-")
+              .append(batch * 50 + i)
+              .append("\"}");
+        }
+        HttpResponse<String> rb =
+            client.send(
+                HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"revision\":\"" + curRev + "\",\"appendHistory\":[" + items + "]}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, rb.statusCode());
+        curRev = JsonParser.parseObject(rb.body()).getString("revision");
+      }
+      revAfterHistory = curRev;
+    }
+
+    // Re-open server and verify .sozo/replays/ persisted across restart
+    assertTrue(Files.isDirectory(projectDir.resolve(".sozo/replays")));
+    try (SozoStudioServer server = new SozoStudioServer(cfg)) {
+      server.start();
+      String url = server.baseUrl() + "/api/replays";
+      JsonObject loaded =
+          JsonParser.parseObject(
+              client
+                  .send(
+                      HttpRequest.newBuilder(URI.create(url)).GET().build(),
+                      HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                  .body());
+      assertEquals(revAfterHistory, loaded.getString("revision"));
+      assertEquals(1, loaded.getArray("cases").size());
+      assertEquals(ReplayStore.MAX_HISTORY, loaded.getArray("history").size());
+
+      // Clear history
+      HttpResponse<String> cleared =
+          client.send(
+              HttpRequest.newBuilder(URI.create(url))
+                  .header("Content-Type", "application/json")
+                  .POST(
+                      HttpRequest.BodyPublishers.ofString(
+                          "{\"revision\":\"" + revAfterHistory + "\",\"clearHistory\":true}",
+                          StandardCharsets.UTF_8))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      assertEquals(200, cleared.statusCode());
+      JsonObject sc = JsonParser.parseObject(cleared.body());
+      assertEquals(0, sc.getArray("history").size());
+
+      // Delete case
+      HttpResponse<String> deleted =
+          client.send(
+              HttpRequest.newBuilder(URI.create(url))
+                  .header("Content-Type", "application/json")
+                  .POST(
+                      HttpRequest.BodyPublishers.ofString(
+                          "{\"revision\":\"" + sc.getString("revision") + "\",\"deleteCase\":\"intro_jump\"}",
+                          StandardCharsets.UTF_8))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      assertEquals(200, deleted.statusCode());
+      assertEquals(0, JsonParser.parseObject(deleted.body()).getArray("cases").size());
+
+      // Reject unsafe slot / multiple ops
+      assertEquals(
+          400,
+          client
+              .send(
+                  HttpRequest.newBuilder(URI.create(url))
+                      .header("Content-Type", "application/json")
+                      .POST(
+                          HttpRequest.BodyPublishers.ofString(
+                              "{\"revision\":\""
+                                  + JsonParser.parseObject(deleted.body()).getString("revision")
+                                  + "\",\"case\":{\"id\":\"x\",\"title\":\"X\",\"slot\":\"../bad\",\"timeline\":\"A\",\"expected\":\"e\"}}",
+                              StandardCharsets.UTF_8))
+                      .build(),
+                  HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+              .statusCode());
+    }
+  }
+
+  @Test
+  public void romSwapAppliesBpsAndIpsPatchesServerSideWithBoundsAndChecks() throws Exception {
+    Path projectDir = tempFolder.newFolder("patch-swap-proj").toPath();
+    byte[] baseBody = new byte[0x8000];
+    baseBody[0x10] = 0x11;
+    byte[] headeredBase = new byte[512 + baseBody.length];
+    headeredBase[0] = 0x01; // copier header byte stripped before patching
+    System.arraycopy(baseBody, 0, headeredBase, 512, baseBody.length);
+    Path baseRom = projectDir.resolve("base.smc");
+    Files.write(baseRom, headeredBase);
+
+    byte[] moddedBps = baseBody.clone();
+    moddedBps[0x10] = 0x55;
+    moddedBps[0x200] = (byte) 0xAB;
+    byte[] bpsBytes = BpsCodec.encode(baseBody, moddedBps);
+
+    byte[] otherBase = baseBody.clone();
+    otherBase[0x05] = 0x77;
+    byte[] mismatchedBps = BpsCodec.encode(otherBase, moddedBps);
+
+    byte[] moddedIps = baseBody.clone();
+    moddedIps[0x20] = 0x33;
+    byte[] ipsBytes = IpsCodec.encode(baseBody, moddedIps);
+
+    List<RecordedSwap> swapsA = Collections.synchronizedList(new ArrayList<>());
+    HttpServer mockA = createSwapMockSylph(swapsA, "current.sfc");
+    mockA.start();
+    try {
+      String urlA = "http://127.0.0.1:" + mockA.getAddress().getPort();
+      HttpClient client = HttpClient.newHttpClient();
+
+      // Without --base-rom -> 400
+      try (SozoStudioServer noBase =
+          new SozoStudioServer(
+              SozoStudioServer.Config.forProject(projectDir).withPort(0).withSylphUrl(urlA))) {
+        noBase.start();
+        HttpResponse<String> resp =
+            client.send(
+                HttpRequest.newBuilder(URI.create(noBase.baseUrl() + "/api/sylph/rom/swap"))
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Sylph-Rom-Name", "hack.bps")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(bpsBytes))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(400, resp.statusCode());
+      }
+
+      try (SozoStudioServer server =
+          new SozoStudioServer(
+              SozoStudioServer.Config.forProject(projectDir)
+                  .withPort(0)
+                  .withBaseRomPath(baseRom)
+                  .withSylphUrl(urlA)
+                  .withSylphPassword("sylph"))) {
+        server.start();
+        String swapUrl = server.baseUrl() + "/api/sylph/rom/swap";
+
+        // Valid BPS applied against headerless base ROM, forwarded as .sfc
+        HttpResponse<String> bpsResp =
+            client.send(
+                HttpRequest.newBuilder(URI.create(swapUrl))
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Sylph-Rom-Name", "demo_patch.bps")
+                    .header("X-Sylph-Reload-Mode", "cold_boot")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(bpsBytes))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, bpsResp.statusCode());
+        RecordedSwap recBps = swapsA.get(swapsA.size() - 1);
+        assertEquals("demo_patch.sfc", recBps.romName);
+        assertArrayEquals(moddedBps, recBps.body);
+
+        // Valid IPS applied and forwarded as .sfc
+        HttpResponse<String> ipsResp =
+            client.send(
+                HttpRequest.newBuilder(URI.create(swapUrl))
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Sylph-Rom-Name", "fix.ips")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(ipsBytes))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, ipsResp.statusCode());
+        RecordedSwap recIps = swapsA.get(swapsA.size() - 1);
+        assertEquals("fix.sfc", recIps.romName);
+        assertArrayEquals(moddedIps, recIps.body);
+
+        // BPS CRC mismatch -> 409
+        HttpResponse<String> mismatch =
+            client.send(
+                HttpRequest.newBuilder(URI.create(swapUrl))
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Sylph-Rom-Name", "wrong.bps")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(mismatchedBps))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(409, mismatch.statusCode());
+
+        // Malformed IPS -> 400
+        HttpResponse<String> badIps =
+            client.send(
+                HttpRequest.newBuilder(URI.create(swapUrl))
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Sylph-Rom-Name", "bad.ips")
+                    .POST(HttpRequest.BodyPublishers.ofString("NOPE", StandardCharsets.US_ASCII))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(400, badIps.statusCode());
+
+        // Oversized > 4 MiB patch -> 413 (early Content-Length rejection)
+        try (Socket socket = new Socket("127.0.0.1", server.port())) {
+          socket.setSoTimeout(5000);
+          String req =
+              "POST /api/sylph/rom/swap HTTP/1.1\r\n"
+                  + "Host: 127.0.0.1:"
+                  + server.port()
+                  + "\r\n"
+                  + "Content-Type: application/octet-stream\r\n"
+                  + "X-Sylph-Rom-Name: huge.bps\r\n"
+                  + "Content-Length: "
+                  + (4 * 1024 * 1024 + 1)
+                  + "\r\n"
+                  + "Connection: close\r\n\r\n";
+          OutputStream os = socket.getOutputStream();
+          os.write(req.getBytes(StandardCharsets.US_ASCII));
+          os.flush();
+          socket.shutdownOutput();
+          String bigPatchResp =
+              new String(socket.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+          assertTrue(
+              "Expected 413 on oversized patch, got: " + bigPatchResp,
+              bigPatchResp.startsWith("HTTP/1.1 413"));
+        }
+      }
+    } finally {
+      mockA.stop(0);
+    }
+  }
+
+  @Test
+  public void syncStateSupportsBidirectionalPauseAlignedTransferAndValidation() throws Exception {
+    Path projectDir = tempFolder.newFolder("sync-state-proj").toPath();
+    List<String> logA = Collections.synchronizedList(new ArrayList<>());
+    List<String> logB = Collections.synchronizedList(new ArrayList<>());
+    HttpServer mockA = createMockSylph(logA, "A");
+    HttpServer mockB = createMockSylph(logB, "B");
+    mockA.start();
+    mockB.start();
+    try {
+      SozoStudioServer.Config cfg =
+          SozoStudioServer.Config.forProject(projectDir)
+              .withPort(0)
+              .withSylphUrl("http://127.0.0.1:" + mockA.getAddress().getPort())
+              .withSylphCompareUrl("http://127.0.0.1:" + mockB.getAddress().getPort())
+              .withSylphPassword("sylph");
+      try (SozoStudioServer server = new SozoStudioServer(cfg)) {
+        server.start();
+        String url = server.baseUrl() + "/api/sylph/sync-state";
+        HttpClient client = HttpClient.newHttpClient();
+
+        // Sync B -> A with allow_rom_mismatch=false and align_pause=true
+        HttpResponse<String> resp =
+            client.send(
+                HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "{\"from\":\"b\",\"to\":\"a\",\"allow_rom_mismatch\":false,\"align_pause\":true}",
+                            StandardCharsets.UTF_8))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, resp.statusCode());
+        JsonObject json = JsonParser.parseObject(resp.body());
+        assertTrue(json.getBool("ok"));
+        assertEquals("b", json.getString("from"));
+        assertEquals("a", json.getString("to"));
+        assertFalse(json.getBool("allow_rom_mismatch"));
+        assertTrue(json.getBool("pause_aligned"));
+        assertFalse("Temp path must not leak", resp.body().contains(".state"));
+        assertTrue(logB.stream().anyMatch(s -> s.contains("/api/play/control") && s.contains("\"running\":false")));
+        assertTrue(logB.stream().anyMatch(s -> s.contains("\"export\"")));
+        assertTrue(logA.stream().anyMatch(s -> s.contains("\"import\"") && s.contains("\"allow_rom_mismatch\":false")));
+        assertTrue(logA.stream().anyMatch(s -> s.contains("/api/play/control") && s.contains("\"running\":false")));
+
+        // Reject same endpoint, invalid endpoint, and client-supplied path
+        for (String bad : List.of("{\"from\":\"a\",\"to\":\"a\"}", "{\"from\":\"c\"}", "{\"path\":\"/tmp/x.state\"}")) {
+          assertEquals(
+              400,
+              client
+                  .send(
+                      HttpRequest.newBuilder(URI.create(url))
+                          .header("Content-Type", "application/json")
+                          .POST(HttpRequest.BodyPublishers.ofString(bad, StandardCharsets.UTF_8))
+                          .build(),
+                      HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                  .statusCode());
+        }
+      }
+    } finally {
+      mockA.stop(0);
+      mockB.stop(0);
+    }
+  }
+
+  @Test
+  public void mapPreviewFallbackAndMapPatchJsonValidation() throws Exception {
+    Path projectDir = tempFolder.newFolder("map-preview-proj").toPath();
+    Path modsMaps = projectDir.resolve("mods/maps");
+    Files.createDirectories(modsMaps);
+
+    // 16x8 indexed PNG atlas holding two 8x8 tiles (tile 0 = index 1, tile 1 = index 2)
+    byte[] atlasIdx = new byte[16 * 8];
+    for (int y = 0; y < 8; y++) {
+      for (int x = 0; x < 8; x++) {
+        atlasIdx[y * 16 + x] = 1;
+        atlasIdx[y * 16 + 8 + x] = 2;
+      }
+    }
+    byte[] palette = {0, 0, 0, (byte) 255, 0, 0, 0, (byte) 255, 0};
+    Files.write(modsMaps.resolve("tiles.png"), IndexedPng.encode(16, 8, 8, atlasIdx, palette));
+    Path mapJson = modsMaps.resolve("room01.map.patch.json");
+    Files.writeString(
+        mapJson,
+        "{\"width\":2,\"height\":1,\"tileSize\":8,\"tileset\":\"tiles.png\",\"cells\":[1,0]}",
+        StandardCharsets.UTF_8);
+
+    Path outside = tempFolder.newFile("secret.png").toPath();
+    Files.write(outside, IndexedPng.encode(16, 8, 8, atlasIdx, palette));
+    Path escapeJson = modsMaps.resolve("escape.map.patch.json");
+    Files.writeString(
+        escapeJson, "{\"preview\":\"../../../secret.png\"}", StandardCharsets.UTF_8);
+
+    try (SozoStudioServer server =
+        new SozoStudioServer(SozoStudioServer.Config.forProject(projectDir).withPort(0))) {
+      server.start();
+      String base = server.baseUrl();
+      HttpClient client = HttpClient.newHttpClient();
+
+      // Atlas-rendered preview PNG
+      HttpResponse<byte[]> preview =
+          client.send(
+              HttpRequest.newBuilder(
+                      URI.create(base + "/api/ide/map-preview?id=core:mod:maps/room01.map.patch.json"))
+                  .GET()
+                  .build(),
+              HttpResponse.BodyHandlers.ofByteArray());
+      assertEquals(200, preview.statusCode());
+      IndexedPng.Image decoded = IndexedPng.decode(preview.body());
+      assertEquals(16, decoded.width());
+      assertEquals(8, decoded.height());
+      assertEquals(2, decoded.indices()[0] & 0xFF);
+      assertEquals(1, decoded.indices()[8] & 0xFF);
+
+      // Traversal preview rejected (404)
+      HttpResponse<byte[]> escaped =
+          client.send(
+              HttpRequest.newBuilder(
+                      URI.create(base + "/api/ide/map-preview?id=core:mod:maps/escape.map.patch.json"))
+                  .GET()
+                  .build(),
+              HttpResponse.BodyHandlers.ofByteArray());
+      assertEquals(404, escaped.statusCode());
+
+      // Invalid JSON in .map.patch.json rejected with 400 on save
+      JsonObject detail =
+          JsonParser.parseObject(
+              client
+                  .send(
+                      HttpRequest.newBuilder(
+                              URI.create(base + "/api/ide/resource?id=core:mod:maps/room01.map.patch.json"))
+                          .GET()
+                          .build(),
+                      HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                  .body());
+      HttpResponse<String> badSave =
+          client.send(
+              HttpRequest.newBuilder(URI.create(base + "/api/ide/resource"))
+                  .header("Content-Type", "application/json")
+                  .POST(
+                      HttpRequest.BodyPublishers.ofString(
+                          "{\"id\":\"core:mod:maps/room01.map.patch.json\",\"text\":\"not-json\",\"revision\":\""
+                              + detail.getString("revision")
+                              + "\"}",
+                          StandardCharsets.UTF_8))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      assertEquals(400, badSave.statusCode());
     }
   }
 

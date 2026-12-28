@@ -22,6 +22,7 @@ import sozo.kintsugi.json.JsonValue;
 /** Shared HTTP/JSON/path utilities used by Sozo Studio Core and game-specific studio plugins. */
 public final class StudioHttpUtil {
   public static final int MAX_BODY_BYTES = 4 * 1024 * 1024;
+  public static final int MAX_PATCH_UPLOAD_BYTES = 4 * 1024 * 1024;
   public static final int MAX_ROM_UPLOAD_BYTES = 16 * 1024 * 1024;
   private static final Pattern SAFE_SEGMENT = Pattern.compile("^[A-Za-z0-9._-]+$");
 

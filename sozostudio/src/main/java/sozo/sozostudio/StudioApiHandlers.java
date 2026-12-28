@@ -25,6 +25,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import sozo.kintsugi.bps.BpsCodec;
+import sozo.kintsugi.bps.BpsException;
+import sozo.kintsugi.ips.IpsCodec;
+import sozo.kintsugi.ips.IpsException;
 import sozo.kintsugi.json.JsonArray;
 import sozo.kintsugi.json.JsonCanonical;
 import sozo.kintsugi.json.JsonException;
@@ -33,6 +37,7 @@ import sozo.kintsugi.json.JsonObject;
 import sozo.kintsugi.json.JsonParser;
 import sozo.kintsugi.json.JsonString;
 import sozo.kintsugi.json.JsonValue;
+import sozo.plugin.api.RomHeaderUtils;
 import sozo.sozostudio.CorePaletteStore.PaletteData;
 import sozo.sozostudio.CorePaletteStore.PaletteSummary;
 import sozo.sozostudio.CoreStudioHost.PluginSnapshot;
@@ -92,6 +97,7 @@ public final class StudioApiHandlers {
                   "sylph_functions",
                   "sylph_structs",
                   "sylph_mode",
+                  "sylph_poke",
                   "sylph_mem",
                   "sylph_reload_rom")));
 
@@ -120,6 +126,7 @@ public final class StudioApiHandlers {
   private final CoreStudioHost host;
   private final CoreIdeResourceProvider ideFallback;
   private final ResearchApi research;
+  private final ReplayApi replays;
   private final String sylphBaseUrl;
   private final String sylphCompareBaseUrl;
   private final String sylphPassword;
@@ -133,6 +140,7 @@ public final class StudioApiHandlers {
     this.host = Objects.requireNonNull(host, "host");
     this.ideFallback = new CoreIdeResourceProvider(host.config());
     this.research = new ResearchApi(host.config(), this::callResearchTool);
+    this.replays = new ReplayApi(host.config());
     this.sylphBaseUrl = normalizeBaseUrl(host.config().sylphUrl());
     this.sylphCompareBaseUrl = normalizeBaseUrl(host.config().sylphCompareUrl());
     this.sylphPassword = host.config().sylphPassword();
@@ -194,6 +202,10 @@ public final class StudioApiHandlers {
     switch (root) {
       case "research" -> {
         research.handle(exchange, method, segs);
+        return;
+      }
+      case "replays" -> {
+        replays.handle(exchange, method, segs);
         return;
       }
       case "ide" -> {
@@ -269,6 +281,11 @@ public final class StudioApiHandlers {
         if (segs.length == 3 && "sync-ab".equals(segs[2])) {
           requireMethod(exchange, method, "POST");
           handleSylphSyncAb(exchange);
+          return;
+        }
+        if (segs.length == 3 && "sync-state".equals(segs[2])) {
+          requireMethod(exchange, method, "POST");
+          handleSylphSyncState(exchange);
           return;
         }
         if (segs.length == 4 && "rom".equals(segs[2]) && "swap".equals(segs[3])) {
@@ -357,6 +374,21 @@ public final class StudioApiHandlers {
       }
       exchange.getResponseHeaders().set("Allow", "GET, POST");
       sendError(exchange, 405, "Method not allowed: " + method);
+      return;
+    }
+    if (segs.length == 3 && "map-preview".equals(segs[2])) {
+      requireMethod(exchange, method, "GET");
+      String id = parseQuery(exchange.getRequestURI().getRawQuery()).get("id");
+      if (id == null || id.isBlank()) {
+        sendError(exchange, 400, "Missing required query parameter: id");
+        return;
+      }
+      byte[] png = ideFallback.loadMapPreview(id);
+      if (png == null) {
+        sendError(exchange, 404, "No map preview available for: " + id);
+        return;
+      }
+      sendBytes(exchange, 200, "image/png", png);
       return;
     }
     if (segs.length == 3 && "map".equals(segs[2])) {
@@ -552,11 +584,11 @@ public final class StudioApiHandlers {
     int byteAddr = (startColor & 0xFF) * 2;
     JsonObject toolReq =
         JsonObject.builder()
-            .put("tool", "sylph_mem")
+            .put("tool", "sylph_poke")
             .put(
                 "args",
                 JsonObject.builder()
-                    .put("addr", byteAddr)
+                    .put("address", byteAddr)
                     .put("hex", hexBytes.toString())
                     .put("op", "write")
                     .put("space", "cgram")
@@ -774,9 +806,13 @@ public final class StudioApiHandlers {
 
   private void handleSylphRomSwapBinary(HttpExchange exchange, String targetBaseUrl)
       throws IOException {
-    // Reject declared oversized bodies before allocating or parsing.
-    byte[] rawRom = readBodyBytesBounded(exchange, MAX_ROM_UPLOAD_BYTES);
     String romName = sanitizeRomUploadName(exchange.getRequestHeaders().getFirst("X-Sylph-Rom-Name"));
+    boolean isBps = romName.endsWith(".bps");
+    boolean isIps = romName.endsWith(".ips");
+    boolean isPatch = isBps || isIps;
+    int maxUploadBytes = isPatch ? MAX_PATCH_UPLOAD_BYTES : MAX_ROM_UPLOAD_BYTES;
+    // Reject declared oversized bodies before allocating or parsing.
+    byte[] payload = readBodyBytesBounded(exchange, maxUploadBytes);
     String rawModeHeader = exchange.getRequestHeaders().getFirst("X-Sylph-Reload-Mode");
     String mode = validateReloadModeHeader(rawModeHeader);
     String slot = validateReloadSlot(mode, exchange.getRequestHeaders().getFirst("X-Sylph-Slot"));
@@ -785,15 +821,53 @@ public final class StudioApiHandlers {
             "X-Sylph-Allow-Rom-Mismatch",
             exchange.getRequestHeaders().getFirst("X-Sylph-Allow-Rom-Mismatch"),
             true);
-    if (rawRom.length == 0) {
-      throw new BadRequestException("Empty ROM upload body");
+    if (payload.length == 0) {
+      throw new BadRequestException(isPatch ? "Empty patch upload body" : "Empty ROM upload body");
+    }
+
+    byte[] rawRom;
+    String forwardedName;
+    if (isPatch) {
+      Path baseRom = host.config().baseRomPath();
+      if (baseRom == null || !Files.isRegularFile(baseRom)) {
+        throw new BadRequestException("Patch swap requires a configured base ROM (--base-rom)");
+      }
+      long baseSize = Files.size(baseRom);
+      if (baseSize > (long) MAX_ROM_UPLOAD_BYTES + RomHeaderUtils.SMC_HEADER_BYTES) {
+        throw new BadRequestException("Configured base ROM exceeds maximum supported size");
+      }
+      byte[] baseBytes = RomHeaderUtils.stripSmcHeader(Files.readAllBytes(baseRom));
+      try {
+        rawRom =
+            isBps
+                ? BpsCodec.apply(baseBytes, payload)
+                : IpsCodec.apply(baseBytes, payload, MAX_ROM_UPLOAD_BYTES);
+      } catch (BpsException e) {
+        String msg = e.getMessage() != null ? e.getMessage() : "Invalid BPS patch";
+        if (msg.toLowerCase(Locale.ROOT).contains("mismatch")) {
+          sendError(exchange, 409, "BPS patch mismatch: " + msg);
+          return;
+        }
+        throw new BadRequestException("Invalid BPS patch: " + msg);
+      } catch (IpsException e) {
+        String msg = e.getMessage() != null ? e.getMessage() : "Invalid IPS patch";
+        throw new BadRequestException("Invalid IPS patch: " + msg);
+      }
+      if (rawRom.length > MAX_ROM_UPLOAD_BYTES) {
+        throw new PayloadTooLargeException(
+            "Patched ROM exceeds maximum size of " + MAX_ROM_UPLOAD_BYTES + " bytes");
+      }
+      forwardedName = romName.substring(0, romName.length() - 4) + ".sfc";
+    } else {
+      rawRom = payload;
+      forwardedName = romName;
     }
 
     HttpRequest.Builder rb =
         HttpRequest.newBuilder(URI.create(targetBaseUrl + "/api/rom/swap"))
             .timeout(SYLPH_REQUEST_TIMEOUT)
             .header("Content-Type", "application/octet-stream")
-            .header("X-Sylph-Rom-Name", romName)
+            .header("X-Sylph-Rom-Name", forwardedName)
             .header("X-Sylph-Reload-Mode", mode)
             .header("X-Sylph-Allow-Rom-Mismatch", Boolean.toString(allowRomMismatch))
             .POST(HttpRequest.BodyPublishers.ofByteArray(rawRom));
@@ -889,8 +963,11 @@ public final class StudioApiHandlers {
       throw new BadRequestException("Invalid X-Sylph-Rom-Name header: path traversal disallowed");
     }
     String lower = trimmed.toLowerCase(Locale.ROOT);
-    if (!lower.endsWith(".sfc") && !lower.endsWith(".smc")) {
-      throw new BadRequestException("X-Sylph-Rom-Name must end with .sfc or .smc");
+    if (!lower.endsWith(".sfc")
+        && !lower.endsWith(".smc")
+        && !lower.endsWith(".bps")
+        && !lower.endsWith(".ips")) {
+      throw new BadRequestException("X-Sylph-Rom-Name must end with .sfc, .smc, .bps, or .ips");
     }
     String stem = trimmed.substring(0, trimmed.length() - 4);
     String ext = lower.substring(trimmed.length() - 4);
@@ -935,6 +1012,63 @@ public final class StudioApiHandlers {
   // ------------------------------------------------------------------ sylph proxy & embed
 
   private void handleSylphSyncAb(HttpExchange exchange) throws IOException {
+    performSylphSync(exchange, "a", "b", true, false, 2, true);
+  }
+
+  private void handleSylphSyncState(HttpExchange exchange) throws IOException {
+    JsonObject body = parseOptionalJsonBody(exchange);
+    if (body == null) {
+      body = JsonObject.empty();
+    }
+    if (body.containsKey("path") || body.containsKey("file")) {
+      throw new BadRequestException("Client-supplied state paths are disallowed");
+    }
+    String rawFrom = body.getOptionalString("from");
+    if (rawFrom == null) {
+      rawFrom = body.getOptionalString("source");
+    }
+    String from = normalizeSyncEndpoint(rawFrom == null ? "a" : rawFrom, "from");
+    String rawTo = body.getOptionalString("to");
+    if (rawTo == null) {
+      rawTo = body.getOptionalString("target");
+    }
+    String to = normalizeSyncEndpoint(rawTo == null ? ("a".equals(from) ? "b" : "a") : rawTo, "to");
+    if (from.equals(to)) {
+      throw new BadRequestException("Sync source and target must differ");
+    }
+    boolean allowRomMismatch = body.getOptionalBool("allow_rom_mismatch", true);
+    boolean alignPause = body.getOptionalBool("align_pause", true);
+    int stepFrames = 0;
+    if (body.containsKey("step_frames") && !(body.get("step_frames") instanceof JsonNull)) {
+      long sf = body.getLong("step_frames");
+      if (sf < 0 || sf > 8) {
+        throw new BadRequestException("step_frames must be between 0 and 8");
+      }
+      stepFrames = (int) sf;
+    }
+    performSylphSync(exchange, from, to, allowRomMismatch, alignPause, stepFrames, false);
+  }
+
+  private static String normalizeSyncEndpoint(String raw, String field) {
+    String norm = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+    if ("a".equals(norm) || "primary".equals(norm)) {
+      return "a";
+    }
+    if ("b".equals(norm) || "compare".equals(norm)) {
+      return "b";
+    }
+    throw new BadRequestException("Invalid " + field + " target: " + raw + " (expected a or b)");
+  }
+
+  private void performSylphSync(
+      HttpExchange exchange,
+      String from,
+      String to,
+      boolean allowRomMismatch,
+      boolean alignPause,
+      int stepFrames,
+      boolean legacyShape)
+      throws IOException {
     if (sylphBaseUrl == null || sylphCompareBaseUrl == null || httpClient == null) {
       sendError(
           exchange,
@@ -942,7 +1076,23 @@ public final class StudioApiHandlers {
           "A/B state sync requires both --sylph-url (A) and --sylph-compare-url (B)");
       return;
     }
-    Path tmpState = Files.createTempFile("sozo-studio-sync-ab-", ".state");
+    String fromUrl = "a".equals(from) ? sylphBaseUrl : sylphCompareBaseUrl;
+    String toUrl = "a".equals(to) ? sylphBaseUrl : sylphCompareBaseUrl;
+    String fromLabel = from.toUpperCase(Locale.ROOT);
+    String toLabel = to.toUpperCase(Locale.ROOT);
+
+    boolean pauseAligned = false;
+    byte[] pausePayload = "{\"p1_mask\":0,\"running\":false}".getBytes(StandardCharsets.UTF_8);
+    if (alignPause) {
+      try {
+        HttpResponse<byte[]> pResp = sendSylphPost(fromUrl, "/api/play/control", pausePayload);
+        pauseAligned = pResp.statusCode() >= 200 && pResp.statusCode() < 300;
+      } catch (IOException ignored) {
+        pauseAligned = false;
+      }
+    }
+
+    Path tmpState = Files.createTempFile("sozo-studio-sync-state-", ".state");
     try {
       String statePath = tmpState.toAbsolutePath().normalize().toString();
       JsonObject exportReq =
@@ -951,9 +1101,18 @@ public final class StudioApiHandlers {
               .put("args", JsonObject.builder().put("op", "export").put("slot", statePath).build())
               .build();
       HttpResponse<byte[]> expResp =
-          sendSylphPost(sylphBaseUrl, "/api/tool", JsonCanonical.formatCompactBytes(exportReq));
-      if (expResp.statusCode() < 200 || expResp.statusCode() >= 300) {
-        sendError(exchange, 502, "Failed to export state from Sylph A (" + expResp.statusCode() + ")");
+          sendSylphPost(fromUrl, "/api/tool", JsonCanonical.formatCompactBytes(exportReq));
+      JsonObject expJson = tryParseJsonObject(expResp.body());
+      if (expResp.statusCode() < 200
+          || expResp.statusCode() >= 300
+          || (expJson != null
+              && expJson.containsKey("ok")
+              && expJson.get("ok").isBool()
+              && !expJson.getBool("ok"))) {
+        sendError(
+            exchange,
+            502,
+            "Failed to export state from Sylph " + fromLabel + " (" + expResp.statusCode() + ")");
         return;
       }
 
@@ -963,36 +1122,95 @@ public final class StudioApiHandlers {
               .put(
                   "args",
                   JsonObject.builder()
-                      .put("allow_rom_mismatch", true)
+                      .put("allow_rom_mismatch", allowRomMismatch)
                       .put("op", "import")
                       .put("slot", statePath)
                       .build())
               .build();
       HttpResponse<byte[]> impResp =
-          sendSylphPost(
-              sylphCompareBaseUrl, "/api/tool", JsonCanonical.formatCompactBytes(importReq));
-      if (impResp.statusCode() < 200 || impResp.statusCode() >= 300) {
-        sendError(exchange, 502, "Failed to import state into Sylph B (" + impResp.statusCode() + ")");
+          sendSylphPost(toUrl, "/api/tool", JsonCanonical.formatCompactBytes(importReq));
+      JsonObject impJson = tryParseJsonObject(impResp.body());
+      if (impResp.statusCode() < 200
+          || impResp.statusCode() >= 300
+          || (impJson != null
+              && impJson.containsKey("ok")
+              && impJson.get("ok").isBool()
+              && !impJson.getBool("ok"))) {
+        sendError(
+            exchange,
+            502,
+            "Failed to import state into Sylph " + toLabel + " (" + impResp.statusCode() + ")");
         return;
       }
 
-      JsonObject stepReq =
-          JsonObject.builder()
-              .put("tool", "sylph_step")
-              .put("args", JsonObject.builder().put("frames", 2).build())
-              .build();
-      sendSylphPost(sylphCompareBaseUrl, "/api/tool", JsonCanonical.formatCompactBytes(stepReq));
+      if (stepFrames > 0) {
+        JsonObject stepReq =
+            JsonObject.builder()
+                .put("tool", "sylph_step")
+                .put("args", JsonObject.builder().put("frames", stepFrames).build())
+                .build();
+        sendSylphPost(toUrl, "/api/tool", JsonCanonical.formatCompactBytes(stepReq));
+      }
 
-      sendJson(
-          exchange,
-          200,
+      if (alignPause) {
+        try {
+          HttpResponse<byte[]> pResp = sendSylphPost(toUrl, "/api/play/control", pausePayload);
+          pauseAligned = pauseAligned && pResp.statusCode() >= 200 && pResp.statusCode() < 300;
+        } catch (IOException ignored) {
+          pauseAligned = false;
+        }
+      }
+
+      if (legacyShape) {
+        sendJson(
+            exchange,
+            200,
+            JsonObject.builder()
+                .put("ok", true)
+                .put("sylph_a", sylphBaseUrl)
+                .put("sylph_b", sylphCompareBaseUrl)
+                .build());
+        return;
+      }
+
+      JsonObject meta = impJson != null ? impJson.getOptionalObject("result") : null;
+      if (meta == null && expJson != null) {
+        meta = expJson.getOptionalObject("result");
+      }
+      JsonObject.Builder out =
           JsonObject.builder()
+              .put("allow_rom_mismatch", allowRomMismatch)
+              .put("from", from)
               .put("ok", true)
-              .put("sylph_a", sylphBaseUrl)
-              .put("sylph_b", sylphCompareBaseUrl)
-              .build());
+              .put("pause_aligned", pauseAligned)
+              .put("to", to);
+      if (meta != null) {
+        if (meta.containsKey("frame") && meta.get("frame").isInt()) {
+          out.put("frame", meta.getLong("frame"));
+        }
+        String stateHash = meta.getOptionalString("state_hash");
+        if (stateHash != null) {
+          out.put("state_hash", stateHash);
+        }
+        if (meta.containsKey("bytes") && meta.get("bytes").isInt()) {
+          out.put("bytes", meta.getLong("bytes"));
+        }
+      }
+      sendJson(exchange, 200, out.build());
     } finally {
       Files.deleteIfExists(tmpState);
+    }
+  }
+
+  private static JsonObject tryParseJsonObject(byte[] body) {
+    if (body == null || body.length == 0) {
+      return null;
+    }
+    try {
+      JsonValue v = JsonParser.parse(body);
+      return v.isObject() ? v.asObject() : null;
+    } catch (JsonException ignored) {
+      return null;
     }
   }
 

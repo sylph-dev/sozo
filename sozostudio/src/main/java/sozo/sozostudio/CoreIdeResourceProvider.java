@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -16,21 +18,28 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import sozo.kintsugi.codec.png.IndexedPng;
 import sozo.kintsugi.json.JsonArray;
+import sozo.kintsugi.json.JsonException;
 import sozo.kintsugi.json.JsonObject;
+import sozo.kintsugi.json.JsonParser;
+import sozo.kintsugi.json.JsonValue;
 
 /**
  * Fallback project resource discovery for Sozo Studio Core's IDE protocol ({@code
- * /api/ide/resources}, {@code /api/ide/resource}) when no game-specific IDE provider handles the
- * request.
+ * /api/ide/resources}, {@code /api/ide/resource}, {@code /api/ide/map-preview}) when no
+ * game-specific IDE provider handles the request.
  *
  * <p>Scans only real files inside the configured project workspace. Writes via {@code POST
  * /api/ide/resource} are strictly allowlisted to overlay files under {@code mods/} (never raw ROMs
  * or lifted baseline IR) and enforce optimistic concurrency via SHA-256 {@code revision} checks.
+ * Sparse {@code .map.patch.json} overlays saved via this endpoint must parse as valid JSON objects;
+ * structured grid edits ({@code POST /api/ide/map}) require a game-specific plugin session.
  */
 public final class CoreIdeResourceProvider {
   private static final int MAX_SCAN_DEPTH = 6;
   private static final int MAX_RESOURCES = 512;
+  private static final int MAX_PREVIEW_PNG_BYTES = 8 * 1024 * 1024;
 
   private final SozoStudioServer.Config config;
   private final Object lock = new Object();
@@ -115,9 +124,131 @@ public final class CoreIdeResourceProvider {
             "Stale revision for " + id + " (expected " + currentRev + ", got " + expectedRevision + ")",
             encodeDetail(entry));
       }
+      if (target.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".map.patch.json")) {
+        try {
+          JsonValue parsed = JsonParser.parse(newText);
+          if (!parsed.isObject()) {
+            return new SaveResult(false, 400, "Map patch overlay must be a JSON object", null);
+          }
+        } catch (JsonException e) {
+          return new SaveResult(false, 400, "Invalid JSON in map patch overlay: " + e.getMessage(), null);
+        }
+      }
       Files.writeString(target, newText, StandardCharsets.UTF_8);
       return new SaveResult(true, 200, null, encodeDetail(entry));
     }
+  }
+
+  /**
+   * Returns an optional PNG preview for a discovered map/data resource, or {@code null} when no
+   * preview image or indexed-PNG tile atlas is available. Strictly confines all referenced paths
+   * inside the project workspace without following escaping symlinks.
+   */
+  public byte[] loadMapPreview(String id) throws IOException {
+    if (id == null || id.isBlank()) {
+      return null;
+    }
+    synchronized (lock) {
+      DiscoveredEntry entry = scanProjectUnlocked().get(id);
+      if (entry == null
+          || !Files.isRegularFile(entry.file(), LinkOption.NOFOLLOW_LINKS)
+          || (!"map".equals(entry.kind()) && !"data".equals(entry.kind()))) {
+        return null;
+      }
+      Path projRoot = config.projectDir().toAbsolutePath().normalize().toRealPath();
+      Path file = entry.file().toAbsolutePath().normalize();
+      if (!file.toRealPath().startsWith(projRoot)) {
+        return null;
+      }
+      Path parent = file.getParent();
+      String fileName = file.getFileName().toString();
+      String lower = fileName.toLowerCase(Locale.ROOT);
+      if (lower.endsWith(".json") && Files.size(file) <= 2 * 1024 * 1024) {
+        try {
+          JsonValue parsed = JsonParser.parse(Files.readAllBytes(file));
+          if (parsed.isObject()) {
+            JsonObject obj = parsed.asObject();
+            String previewRef = obj.getOptionalString("preview");
+            if (previewRef == null || previewRef.isBlank()) {
+              previewRef = obj.getOptionalString("image");
+            }
+            if (previewRef != null && !previewRef.isBlank()) {
+              byte[] png = readConfinedPng(projRoot, parent, previewRef);
+              if (png != null) {
+                return png;
+              }
+            }
+            String tilesetRef = obj.getOptionalString("tileset");
+            JsonArray cellsArr = obj.getOptionalArray("cells");
+            if (tilesetRef != null
+                && !tilesetRef.isBlank()
+                && cellsArr != null
+                && obj.containsKey("width")
+                && obj.containsKey("height")) {
+              byte[] atlasBytes = readConfinedPng(projRoot, parent, tilesetRef);
+              if (atlasBytes != null) {
+                int w = obj.getInt("width");
+                int h = obj.getInt("height");
+                int tileSize = obj.containsKey("tileSize") ? obj.getInt("tileSize") : 16;
+                int cols = obj.containsKey("tilesetColumns") ? obj.getInt("tilesetColumns") : 0;
+                int firstId = obj.containsKey("tileFirstId") ? obj.getInt("tileFirstId") : 0;
+                if (w > 0 && h > 0 && (long) w * h == cellsArr.size()) {
+                  int[] cells = new int[cellsArr.size()];
+                  for (int i = 0; i < cells.length; i++) {
+                    cells[i] = cellsArr.get(i).asInt();
+                  }
+                  IndexedPng.Image atlas = IndexedPng.decode(atlasBytes);
+                  return MapPreviewRenderer.renderFromAtlas(w, h, cells, atlas, tileSize, cols, firstId);
+                }
+              }
+            }
+          }
+        } catch (JsonException | IllegalArgumentException ignored) {
+          // Fall through to sibling preview lookup.
+        }
+      }
+      String stem =
+          lower.endsWith(".map.patch.json")
+              ? fileName.substring(0, fileName.length() - ".map.patch.json".length())
+              : (lower.endsWith(".json") ? fileName.substring(0, fileName.length() - 5) : fileName);
+      return readConfinedPng(projRoot, parent, stem + ".png");
+    }
+  }
+
+  private static byte[] readConfinedPng(Path projRootReal, Path baseDir, String relativeRef)
+      throws IOException {
+    if (baseDir == null || relativeRef == null || relativeRef.isBlank() || relativeRef.length() > 512) {
+      return null;
+    }
+    if (!relativeRef.toLowerCase(Locale.ROOT).endsWith(".png")) {
+      return null;
+    }
+    Path candidate;
+    try {
+      Path rel = Path.of(relativeRef);
+      if (rel.isAbsolute()) {
+        return null;
+      }
+      candidate = baseDir.resolve(rel).normalize();
+    } catch (InvalidPathException e) {
+      return null;
+    }
+    if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+      return null;
+    }
+    Path real = candidate.toRealPath();
+    if (!real.startsWith(projRootReal) || Files.size(real) > MAX_PREVIEW_PNG_BYTES) {
+      return null;
+    }
+    byte[] bytes = Files.readAllBytes(real);
+    if (bytes.length < 8
+        || bytes[0] != (byte) 0x89
+        || bytes[1] != 'P'
+        || bytes[2] != 'N'
+        || bytes[3] != 'G') {
+      return null;
+    }
+    return bytes;
   }
 
   private JsonObject encodeDetail(DiscoveredEntry e) throws IOException {

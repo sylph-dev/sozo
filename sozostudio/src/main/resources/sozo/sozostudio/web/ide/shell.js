@@ -11,6 +11,8 @@ import {
   sylphToolEndpoint,
   postRomBinarySwap,
   formatRomSwapStatus,
+  postSylphSyncState,
+  formatSyncStateStatus,
 } from "./play.js";
 import { mountAssist } from "./assist.js";
 
@@ -1001,7 +1003,8 @@ function mountGenericAbCompare(container) {
         <button type="button" class="ide-btn" data-ab-input="a" aria-pressed="false">A only</button>
         <button type="button" class="ide-btn" data-ab-input="b" aria-pressed="false">B only</button>
       </div>
-      <button type="button" id="ide-ab-sync" class="ide-btn">Sync State A → B</button>
+      <button type="button" id="ide-ab-sync" class="ide-btn">Sync A → B</button>
+      <button type="button" id="ide-ab-sync-ba" class="ide-btn">Sync B → A</button>
       <button type="button" id="ide-ab-reload" class="ide-btn ide-btn-primary">Pack &amp; Hot-Reload B</button>
     </div>
     <div class="ide-toolbar ide-ab-rom-bar">
@@ -1019,8 +1022,8 @@ function mountGenericAbCompare(container) {
       <button type="button" id="ide-ab-rom-slots-refresh" class="ide-btn hidden" title="Refresh checkpoints" aria-label="Refresh checkpoints">↻</button>
       <label class="ide-ab-check"><input id="ide-ab-rom-mismatch" type="checkbox" checked> Allow ROM mismatch</label>
       <button type="button" id="ide-ab-rom-reload" class="ide-btn">Reload ROM</button>
-      <button type="button" id="ide-ab-rom-swap" class="ide-btn">Swap .sfc/.smc…</button>
-      <input id="ide-ab-rom-file" type="file" accept=".sfc,.smc" hidden tabindex="-1" aria-hidden="true">
+      <button type="button" id="ide-ab-rom-swap" class="ide-btn">Swap ROM/Patch…</button>
+      <input id="ide-ab-rom-file" type="file" accept=".sfc,.smc,.bps,.ips" hidden tabindex="-1" aria-hidden="true">
       <output id="ide-ab-rom-status" class="ide-ab-rom-status" aria-live="polite"></output>
     </div>
     <div class="ide-ab-stage" tabindex="0">
@@ -1227,14 +1230,21 @@ function mountGenericAbCompare(container) {
     }
   });
 
-  container.querySelector("#ide-ab-sync").addEventListener("click", () =>
-    apiPost("/api/sylph/sync-ab", {})
-      .then(() => {
+  const runAbSync = (from, to) =>
+    postSylphSyncState(apiPost, from, to, {
+      allowRomMismatch: getAbAllowMismatch(),
+      alignPause: true,
+    })
+      .then((r) => {
+        syncAbFrame("a");
         syncAbFrame("b");
-        notify("Synced state A → B", "ok");
+        const status = formatSyncStateStatus(r, from, to);
+        romStatusEl.textContent = status;
+        notify(status, "ok");
       })
-      .catch((e) => notify(e.message, "danger"))
-  );
+      .catch((e) => notify(e.message, "danger"));
+  container.querySelector("#ide-ab-sync").addEventListener("click", () => runAbSync("a", "b"));
+  container.querySelector("#ide-ab-sync-ba").addEventListener("click", () => runAbSync("b", "a"));
   container.querySelector("#ide-ab-reload").addEventListener("click", async () => {
     const mode = getAbRomMode();
     try {

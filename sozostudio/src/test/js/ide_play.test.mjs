@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   PLAY_FORWARDED_CODES,
   MAX_ROM_UPLOAD_BYTES,
+  MAX_PATCH_UPLOAD_BYTES,
   buildSylphKeyMessage,
   isEditableOrProtectedTarget,
   safeTargetOrigin,
@@ -990,7 +991,24 @@ test("mountPlay ROM reload/swap modes, load_state validation, pack-and-reload, a
 
   await assert.rejects(
     postRomBinarySwap("a", { name: "notes.txt", size: 4, arrayBuffer: async () => new Uint8Array([1]).buffer }),
-    /\.sfc or \.smc/
+    /\.sfc, \.smc, \.bps, or \.ips/
+  );
+  assert.equal(sanitizeRomHeaderName("mod_v1.bps"), "mod_v1.bps");
+  assert.equal(sanitizeRomHeaderName("fix.IPS"), "fix.ips");
+  await postRomBinarySwap(
+    "b",
+    { name: "mod.bps", size: 4, arrayBuffer: async () => new Uint8Array([0x42, 0x50, 0x53, 0x31]).buffer },
+    { mode: "cold_boot" }
+  );
+  assert.equal(fetchCalls.at(-1).url, "/api/sylph-b/rom/swap");
+  assert.equal(fetchCalls.at(-1).opts.headers["X-Sylph-Rom-Name"], "mod.bps");
+  await assert.rejects(
+    postRomBinarySwap("a", {
+      name: "huge.bps",
+      size: MAX_PATCH_UPLOAD_BYTES + 1,
+      arrayBuffer: async () => new ArrayBuffer(0),
+    }),
+    /4 MiB/
   );
   await assert.rejects(
     postRomBinarySwap("a", {
@@ -1250,5 +1268,148 @@ test("A/B Compare routes keys per Input Target (Both/A/B), releases on switch, a
   assert.equal(binSwap.opts.headers["X-Sylph-Reload-Mode"], "cold_boot");
   assert.equal(frameA.contentWindow.synced, 1);
   assert.equal(romStatus.textContent, "Reloaded custom_a.sfc · cold_boot · frame 88");
+
+  // 5) A/B Compare 1-click Sync A -> B and Sync B -> A
+  cmp.querySelector("#ide-ab-sync").click();
+  await flush();
+  await flush();
+  const syncAb = fetchLog.filter((f) => f.url === "/api/sylph/sync-state").at(-1);
+  assert.ok(syncAb);
+  assert.deepEqual(JSON.parse(syncAb.opts.body), {
+    from: "a",
+    to: "b",
+    allow_rom_mismatch: true,
+    align_pause: true,
+  });
+
+  cmp.querySelector("#ide-ab-sync-ba").click();
+  await flush();
+  await flush();
+  const syncBa = fetchLog.filter((f) => f.url === "/api/sylph/sync-state").at(-1);
+  assert.deepEqual(JSON.parse(syncBa.opts.body), {
+    from: "b",
+    to: "a",
+    allow_rom_mismatch: true,
+    align_pause: true,
+  });
+});
+
+test("mountPlay persists replay cases/history, handles 409 conflict reload, and exposes Sync A/B buttons", async (t) => {
+  const { container } = setupPlayEnv(t);
+  let revCounter = 1;
+  let store = {
+    version: 1,
+    rom: "test-rom",
+    revision: "rev-1",
+    cases: [],
+    history: [],
+  };
+  let forceConflictOnce = false;
+  const syncCalls = [];
+  const makeCtx = () => ({
+    get: async (url) => {
+      if (url === "/api/status") {
+        return {
+          plugin_id: "generic",
+          project_dir: "/tmp/proj",
+          sylph_url: "http://127.0.0.1:9999",
+          sylph_enabled: true,
+          sylph_compare_enabled: true,
+          safe_sylph_tools: ["sylph_state", "sylph_sim"],
+        };
+      }
+      if (url === "/api/replays") {
+        return structuredClone(store);
+      }
+      throw new Error("Unexpected GET " + url);
+    },
+    post: async (url, body) => {
+      if (url === "/api/sylph/sync-state") {
+        syncCalls.push(body);
+        return { ok: true, from: body.from, to: body.to, frame: 55, pause_aligned: true };
+      }
+      if (url === "/api/sylph/tool" && body.tool === "sylph_state") {
+        return { ok: true, result: { slots: [{ slot: "s1", frame: 10 }] } };
+      }
+      if (url === "/api/sylph/tool" && body.tool === "sylph_sim") {
+        return {
+          ok: true,
+          result: {
+            engine: "v2",
+            base: "slot:" + body.args.from_slot,
+            base_hash: "aaa",
+            candidates: [{ accepted: true, frames_run: 4, state_hash: "bbb" }],
+          },
+        };
+      }
+      if (url === "/api/replays") {
+        if (forceConflictOnce || body.revision !== store.revision) {
+          forceConflictOnce = false;
+          store = { ...store, revision: "rev-external" };
+          const err = new Error("Replay suite changed");
+          err.status = 409;
+          err.payload = { current: structuredClone(store) };
+          throw err;
+        }
+        const next = structuredClone(store);
+        if (body.case) next.cases.push(body.case);
+        if (body.deleteCase) next.cases = next.cases.filter((c) => c.id !== body.deleteCase);
+        if (body.appendHistory) next.history = [...body.appendHistory, ...next.history];
+        if (body.clearHistory) next.history = [];
+        next.revision = "rev-" + (++revCounter);
+        store = next;
+        return structuredClone(store);
+      }
+      return { ok: true };
+    },
+  });
+
+  const cleanup1 = await mountPlay(container, makeCtx());
+  const byRole = (role) => container.findAll((el) => el.getAttribute("data-role") === role)[0];
+  const byText = (tag, text) => container.findAll((el) => el.tagName === tag && el.textContent === text)[0];
+  const output = container.findAll((el) => el.tagName === "OUTPUT")[0];
+
+  // Sync buttons in play bar
+  await byRole("sync-ab-btn").onclick();
+  await byRole("sync-ba-btn").onclick();
+  assert.equal(syncCalls.length, 2);
+  assert.equal(syncCalls[0].from, "a");
+  assert.equal(syncCalls[1].from, "b");
+  assert.match(output.textContent, /Synced state B → A · frame 55 \(paused\)/);
+
+  // Capture baseline & run -> persisted to server store
+  const textInputs = container.findAll((el) => el.tagName === "INPUT" && !el.type && el.parentNode?.tagName === "LABEL");
+  const titleInput = textInputs.find((i) => i.parentNode.textContent === "Test name");
+  const timelineInput = textInputs.find((i) => i.parentNode.textContent === "Timeline");
+  titleInput.value = "Jump test";
+  timelineInput.value = "A*4";
+  byRole("checkpoint-slot-select").value = "s1";
+  await byText("BUTTON", "Capture baseline").onclick();
+  assert.equal(store.cases.length, 1);
+  assert.equal(store.cases[0].title, "Jump test");
+
+  await byText("BUTTON", "Run all").onclick();
+  assert.equal(store.history.length, 1);
+  assert.equal(store.history[0].status, "PASS");
+
+  // 409 conflict reloads latest revision cleanly
+  forceConflictOnce = true;
+  await byRole("replay-clear-history").onclick();
+  assert.match(output.textContent, /reloaded latest snapshot/i);
+  assert.equal(store.history.length, 1);
+
+  // Retry succeeds with reloaded revision
+  await byRole("replay-clear-history").onclick();
+  assert.equal(store.history.length, 0);
+
+  cleanup1();
+
+  // Remount loads persisted case from /api/replays (even with fresh project key via remount)
+  const cleanup2 = await mountPlay(container, makeCtx());
+  const articles = container.findAll((el) => el.tagName === "ARTICLE");
+  assert.equal(articles.length, 1);
+  await container.findAll((el) => el.tagName === "BUTTON" && el.textContent === "Remove")[0].onclick();
+  assert.equal(store.cases.length, 0);
+  cleanup2();
 });
 
