@@ -62,6 +62,9 @@ jobs:
           done
           node --test src/test/js/*.test.mjs
 
+      - name: Scripts Python unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
       - name: Kataribe Python unit tests
         run: (cd kataribe && python3 -m unittest discover -s tests -v)
 
@@ -72,6 +75,8 @@ jobs:
           python3 scripts/new_plugin.py smoke_rpg \
             --out "${TMP_PLUGIN}" \
             --display-name "Smoke Test RPG"
+          python3 scripts/lift_status.py validate "${TMP_PLUGIN}/lift-status.json" --strict
+          python3 scripts/lift_status.py render "${TMP_PLUGIN}/lift-status.json" --check-readme "${TMP_PLUGIN}/README.md"
           (cd "${TMP_PLUGIN}" && "${GITHUB_WORKSPACE}/sozostudio/gradlew" --no-daemon check "-PsozoRoot=${GITHUB_WORKSPACE}")
           PYTHONPATH="${GITHUB_WORKSPACE}/kataribe/src" python3 -m unittest discover -s "${TMP_PLUGIN}/kataribe" -v
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Single-command verification runner for Sozo:
 #   1. Repository hygiene scan (scripts/hygiene_check.sh)
-#   2. All 6 Java 17 Gradle modules (check; plus installDist on sozostudio, which runs jsTest)
-#   3. Kataribe Python 3 unittest suite
-#   4. Plugin scaffolder smoke test (scripts/new_plugin.py in a temporary directory)
+#   2. Scripts Python 3 unittest suite (scripts/test_*.py)
+#   3. All 6 Java 17 Gradle modules (check; plus installDist on sozostudio, which runs jsTest)
+#   4. Kataribe Python 3 unittest suite
+#   5. Plugin scaffolder smoke test (scripts/new_plugin.py in a temporary directory)
 #
 # Optional flags:
 #   --publish-local   Also run publishToMavenLocal into a temporary staging repo.
@@ -59,6 +60,8 @@ run_scaffolder_smoke() {
   python3 "${SOZO_ROOT}/scripts/new_plugin.py" sample_rpg \
     --out "${out_dir}" \
     --display-name "Sample Action RPG" || return 1
+  python3 "${SOZO_ROOT}/scripts/lift_status.py" validate "${out_dir}/lift-status.json" --strict || return 1
+  python3 "${SOZO_ROOT}/scripts/lift_status.py" render "${out_dir}/lift-status.json" --check-readme "${out_dir}/README.md" || return 1
   (cd "${out_dir}" && "${SOZO_ROOT}/sozostudio/gradlew" --no-daemon check -PsozoRoot="${SOZO_ROOT}") || return 1
   PYTHONPATH="${SOZO_ROOT}/kataribe/src" python3 -m unittest discover -s "${out_dir}/kataribe" -v || return 1
 }
@@ -73,6 +76,7 @@ run_publish_smoke() {
 }
 
 run_step "hygiene" "${SOZO_ROOT}/scripts/hygiene_check.sh"
+run_step "python:scripts" bash -euo pipefail -c "cd \"${SOZO_ROOT}\" && python3 -m unittest discover -s scripts -p 'test_*.py' -v"
 
 for mod in sozo-plugin-api kintsugi luascript sozomap sozosprite; do
   run_step "gradle:${mod}" run_gradle "${mod}" check
