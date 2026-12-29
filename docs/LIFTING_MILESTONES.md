@@ -219,8 +219,23 @@ When `verdict` is `"FAIL"`, `first_divergence` records `{"frame", "field", "expe
 
 ## 6. End-to-End Lifting Workflow
 
+### Recommended Per-Title Workspace Layout
+
+Keep each title's files inside a single sibling `<slug>-studio/` repository outside `sozo/`:
+
+- `src/` / `engine/` — Sozo game and Studio plugin (`SozoGamePlugin`, `SozoStudioPlugin`).
+- `lift-status.json` — `sozo-lift-status/1` lifting maturity manifest (`L0`–`L6`).
+- `mods/` — clean-room BYOR mod stacks, patches, and localization overlays.
+- `kataribe/<slug>/` — `KataribeGamePlugin` and clean-room lore schemas.
+- `parity/` — `sozo-parity-spec/1` specs and `sozo-parity-report/1` reports.
+- `runtime/` or `android/` — optional clean-room native port or standalone runtime.
+
+Keep copyrighted and user-derived binaries (`*.sfc`, `*.smc`, `*.state`, `*.srm`, `*.kgb`, `*.sqlite`) git-ignored (BYOR only).
+
+### Workflow Steps
+
 1. **Scaffold (`L0`):**
-   - Generate the external plugin workspace with `python3 scripts/new_plugin.py <slug> --out /path/to/<slug>-plugin`.
+   - Generate the external plugin workspace with `python3 scripts/new_plugin.py <slug> --out /path/to/<slug>-studio`.
    - Implement `SozoGamePlugin` / `RomProfileAdapter` and confirm byte-exact round-trip via `kintsugi lift` + `kintsugi pack --verify`.
    - Record `evidence.roundtrip` in `lift-status.json` and run `python3 scripts/lift_status.py validate lift-status.json --strict`.
 2. **Map the ROM (`L1`–`L2a`):**
@@ -252,3 +267,8 @@ When `verdict` is `"FAIL"`, `first_divergence` records `{"frame", "field", "expe
      ```bash
      python3 scripts/lift_status.py render lift-status.json --update-readme README.md
      ```
+   - **Direct `LockstepSession` runner checklist:**
+     - Write each title's own game-specific headless runner directly against Sylph's `sylph.harness.LockstepSession` (in test/tools scope only — never on the runtime classpath) and diff traces via `scripts/parity_diff.py`.
+     - Read **every** reference field directly from `LockstepSession.wram()` / `sram()` / PPU buffers — never copy unmapped fields from the candidate runtime.
+     - Include a **mutation control** (e.g., inject a 1-frame input or 1-byte WRAM perturbation and assert `parity_diff.py` returns `FAIL`).
+     - Enforce **zero 65C816 execution** in the candidate runtime (no `sylph.core.*`, no `MiniCpu65816`, no raw 65C816 opcode fallback interpreter, no un-lowered `OP_CPU` chunks at runtime) and forbid silent opcode-skip stubs during certification.

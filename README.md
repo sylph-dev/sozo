@@ -34,10 +34,12 @@ Sozo ships **zero** game-specific ROM tables, compression quirks, script dialect
 - **Web Studio Plugins (`SozoStudioPlugin`):** Package a standalone studio module implementing `sozo.sozostudio.plugin.SozoStudioPlugin` to mount custom map/sprite/script editors, REST APIs, and ROM pack hooks onto the core `sozostudio` server.
 - **Lore & Localization Plugins (`KataribeGamePlugin`):** Place a `<slug>/plugin.py` exporting `create_plugin(kataribe_root)` in `--plugin-dir` to register per-game canon schemas, text extractors, and script attributers.
 
+Keep each title inside a single sibling `<slug>-studio/` workspace (`mods/`, `kataribe/`, `parity/`, optional `android/`/`runtime/`, and `lift-status.json`); see [docs/LIFTING_MILESTONES.md](docs/LIFTING_MILESTONES.md#recommended-per-title-workspace-layout).
+
 To bootstrap a new external plugin workspace:
 
 ```bash
-python3 scripts/new_plugin.py sample_rpg --out /path/to/sample-rpg-plugin --display-name "Sample RPG"
+python3 scripts/new_plugin.py sample_rpg --out /path/to/sample-rpg-studio --display-name "Sample RPG"
 ```
 
 ### Tracking Lifting Progress (`L0`–`L6`)
