@@ -11,7 +11,12 @@ _SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from kataribe.plugins import KataribePluginRegistry
+from kataribe.plugins import (
+    DEFAULT_EVENT_FLAG_WRAM_BASE,
+    DEFAULT_ROOM_FLAG_WRAM_BASE,
+    KataribePluginRegistry,
+    format_wram_addr,
+)
 
 
 class KataribePluginRegistryTest(unittest.TestCase):
@@ -21,6 +26,15 @@ class KataribePluginRegistryTest(unittest.TestCase):
         fallback = reg.resolve()
         self.assertEqual(fallback.game_id, "generic")
         self.assertEqual(fallback.default_namespace, "generic-1.0")
+        self.assertEqual(fallback.event_flag_wram_base, DEFAULT_EVENT_FLAG_WRAM_BASE)
+        self.assertEqual(fallback.room_flag_wram_base, DEFAULT_ROOM_FLAG_WRAM_BASE)
+        self.assertEqual(format_wram_addr(fallback.event_flag_wram_base, 0), "$7e:0a00")
+        self.assertEqual(format_wram_addr(fallback.room_flag_wram_base, 0), "$7e:0a80")
+        self.assertEqual(format_wram_addr(0x0A00, 5), "$7e:0a05")
+        self.assertEqual(format_wram_addr(0x7F0000, 0x10), "$7f:0010")
+        for bad in (-1, True, 0x1000000):
+            with self.assertRaises(ValueError):
+                format_wram_addr(bad, 0)
         self.assertEqual(reg.resolve(game_id="generic").game_id, "generic")
 
         with self.assertRaises(ValueError):

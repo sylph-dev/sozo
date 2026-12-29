@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Validate, summarize, initialize, and render Sozo lifting status manifests.
 
-Implements the ``sozo-lift-status/1`` schema defined in
+Implements the ``sozo-lift-status/2`` (``L0``–``L7``, 20 subsystems) and legacy
+``sozo-lift-status/1`` (``L0``–``L6``, 18 subsystems) schemas defined in
 ``docs/LIFTING_MILESTONES.md``. Uses Python 3 stdlib only.
 """
 
@@ -14,7 +15,10 @@ import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-SCHEMA_VERSION = "sozo-lift-status/1"
+SCHEMA_V1 = "sozo-lift-status/1"
+SCHEMA_V2 = "sozo-lift-status/2"
+SCHEMA_VERSION = SCHEMA_V1
+SUPPORTED_SCHEMAS = frozenset({SCHEMA_V1, SCHEMA_V2})
 SUMMARY_SCHEMA_VERSION = "sozo-lift-summary/1"
 PARITY_REPORT_SCHEMA = "sozo-parity-report/1"
 
@@ -34,6 +38,9 @@ LEVEL_ORDER: tuple[str, ...] = (
     "L6",
 )
 LEVEL_RANK: dict[str, int] = {lvl: idx for idx, lvl in enumerate(LEVEL_ORDER)}
+
+LEVEL_ORDER_V2: tuple[str, ...] = LEVEL_ORDER + ("L7",)
+LEVEL_RANK_V2: dict[str, int] = {lvl: idx for idx, lvl in enumerate(LEVEL_ORDER_V2)}
 
 STATUS_ORDER: tuple[str, ...] = (
     "opaque",
@@ -85,6 +92,12 @@ SUBSYSTEM_KEYS: tuple[str, ...] = (
 )
 SUBSYSTEM_KEY_SET = frozenset(SUBSYSTEM_KEYS)
 
+SUBSYSTEM_KEYS_V2: tuple[str, ...] = SUBSYSTEM_KEYS + (
+    "native_frontend",
+    "audio_playback",
+)
+SUBSYSTEM_KEY_SET_V2 = frozenset(SUBSYSTEM_KEYS_V2)
+
 DEFAULT_SUBSYSTEM_OWNERS: dict[str, str] = {
     "tables": "rom_data",
     "text": "rom_data",
@@ -106,6 +119,12 @@ DEFAULT_SUBSYSTEM_OWNERS: dict[str, str] = {
     "runtime_core": "hybrid",
 }
 
+DEFAULT_SUBSYSTEM_OWNERS_V2: dict[str, str] = {
+    **DEFAULT_SUBSYSTEM_OWNERS,
+    "native_frontend": "hybrid",
+    "audio_playback": "hybrid",
+}
+
 L1_SUBSYSTEMS: tuple[str, ...] = ("tables", "text")
 L2_SUBSYSTEMS: tuple[str, ...] = (
     "maps",
@@ -115,6 +134,9 @@ L2_SUBSYSTEMS: tuple[str, ...] = (
     "sprites",
     "audio",
 )
+L2B_EDITABLE_SUBSYSTEMS_V2: tuple[str, ...] = L1_SUBSYSTEMS + L2_SUBSYSTEMS
+L2A_VIEWABLE_SUBSYSTEMS_V2: tuple[str, ...] = ("maps", "sprites", "audio")
+PALETTE_SUBSYSTEMS_V2: tuple[str, ...] = ("tiles", "sprites", "maps")
 L4_RELOC_SUBSYSTEMS: tuple[str, ...] = L1_SUBSYSTEMS + L2_SUBSYSTEMS + ("dialogue_vm",)
 L5_ENGINE_SUBSYSTEMS: tuple[str, ...] = (
     "descriptors",
@@ -126,6 +148,79 @@ L5_ENGINE_SUBSYSTEMS: tuple[str, ...] = (
     "menus",
     "engine_code",
 )
+L7_SUBSYSTEMS_V2: tuple[str, ...] = ("native_frontend", "audio_playback")
+
+STUDIO_VIEWABLE_VALUES = frozenset(
+    {
+        "tables",
+        "text",
+        "maps",
+        "overworld",
+        "sprites",
+        "audio",
+        "palettes",
+        "fonts",
+        "opening",
+    }
+)
+STUDIO_EDITABLE_VALUES = frozenset(
+    {
+        "tables",
+        "text",
+        "maps",
+        "collision",
+        "descriptors",
+        "tiles",
+        "sprites",
+        "audio",
+        "palettes",
+        "scripts",
+    }
+)
+STUDIO_INTERACTIVE_ORDER: tuple[str, ...] = (
+    "play_at_selection",
+    "cross_refs",
+    "research_seeds",
+    "port_view",
+)
+STUDIO_INTERACTIVE_VALUES = frozenset(STUDIO_INTERACTIVE_ORDER)
+STUDIO_REQUIRED_KEYS = frozenset(
+    {
+        "viewable",
+        "editable",
+        "interactive",
+        "zero_dead_routes",
+        "lore_attributions_exposed",
+    }
+)
+STUDIO_ALLOWED_KEYS = STUDIO_REQUIRED_KEYS | {"notes"}
+
+NAMING_CATEGORIES: tuple[str, ...] = (
+    "scripts",
+    "maps",
+    "audio",
+    "flags",
+    "objects",
+)
+L3B_NAMING_CATEGORIES: tuple[str, ...] = ("scripts", "flags")
+NAMING_REQUIRED_KEYS = frozenset(NAMING_CATEGORIES) | {
+    "grouped_by_area",
+    "cdl_unannotated_runs",
+}
+NAMING_ALLOWED_KEYS = NAMING_REQUIRED_KEYS | {"notes"}
+
+SECONDARY_VM_REQUIRED_KEYS = frozenset(
+    {
+        "id",
+        "name",
+        "dispatcher",
+        "opcode_count",
+        "lifted",
+        "executed_in_runtime",
+        "status",
+    }
+)
+SECONDARY_VM_ALLOWED_KEYS = SECONDARY_VM_REQUIRED_KEYS | {"notes"}
 
 ALLOWED_TOP_KEYS = frozenset(
     {
@@ -141,11 +236,20 @@ ALLOWED_TOP_KEYS = frozenset(
         "subsystems",
     }
 )
+ALLOWED_TOP_KEYS_V2 = ALLOWED_TOP_KEYS | {"studio", "naming"}
 ALLOWED_ROM_PROFILE_KEYS = frozenset({"mapper", "revisions", "rom_size_bytes"})
+ALLOWED_ROM_PROFILE_KEYS_V2 = ALLOWED_ROM_PROFILE_KEYS | {"multi_revision_verified"}
 ALLOWED_VM_OWNERSHIP_KEYS = frozenset({"owns", "does_not_own", "notes", "hook_catalog"})
+ALLOWED_VM_OWNERSHIP_KEYS_V2 = ALLOWED_VM_OWNERSHIP_KEYS | {"secondary_vms"}
 ALLOWED_EVIDENCE_KEYS = frozenset(
     {"roundtrip", "shuffle_lockstep", "engine_probes", "parity_reports", "kb_audit", "notes"}
 )
+ALLOWED_EVIDENCE_KEYS_V2 = ALLOWED_EVIDENCE_KEYS | {
+    "studio_checks",
+    "symbol_catalog",
+    "frontend_verification",
+    "open_opcode_divergences",
+}
 ALLOWED_SUBSYSTEM_KEYS = frozenset({"status", "owner", "notes", "evidence"})
 
 SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
@@ -174,6 +278,18 @@ def _is_safe_relative_path(raw: str) -> bool:
     return True
 
 
+def _is_v2(data: dict[str, Any]) -> bool:
+    return data.get("schema") == SCHEMA_V2
+
+
+def _level_order(data: dict[str, Any]) -> tuple[str, ...]:
+    return LEVEL_ORDER_V2 if _is_v2(data) else LEVEL_ORDER
+
+
+def _subsystem_keys(data: dict[str, Any]) -> tuple[str, ...]:
+    return SUBSYSTEM_KEYS_V2 if _is_v2(data) else SUBSYSTEM_KEYS
+
+
 def make_initial_manifest(
     slug: str,
     name: str,
@@ -183,34 +299,96 @@ def make_initial_manifest(
     revisions: list[str] | None = None,
     target_level: str = "L6",
     updated: str = "",
+    schema: int = 2,
 ) -> dict[str, Any]:
-    """Return a clean, deterministic starter ``sozo-lift-status/1`` manifest."""
+    """Return a clean, deterministic starter lift-status manifest (v1 or v2)."""
+    if isinstance(schema, bool) or schema not in (1, 2):
+        raise ValueError(f"Invalid schema version {schema!r}: expected 1 or 2")
     if not SLUG_RE.match(slug):
         raise ValueError(
             f"Invalid slug {slug!r}: must match {SLUG_RE.pattern}"
         )
     if not name.strip():
         raise ValueError("Display name must not be blank")
-    if target_level not in LEVEL_RANK:
-        raise ValueError(f"Invalid target level {target_level!r}")
+    valid_levels = LEVEL_RANK_V2 if schema == 2 else LEVEL_RANK
+    if target_level not in valid_levels:
+        raise ValueError(f"Invalid target level {target_level!r} for schema v{schema}")
     if not _is_strict_int(rom_size_bytes) or rom_size_bytes < 0:
         raise ValueError("rom_size_bytes must be a non-negative integer")
     rev_list = list(revisions) if revisions is not None else []
+    if schema == 1:
+        return {
+            "schema": SCHEMA_V1,
+            "slug": slug,
+            "name": name.strip(),
+            "claimed_level": "none",
+            "target_level": target_level,
+            "updated": updated,
+            "rom_profile": {
+                "mapper": mapper,
+                "revisions": rev_list,
+                "rom_size_bytes": rom_size_bytes,
+            },
+            "vm_ownership": {
+                "owns": [],
+                "does_not_own": [],
+                "notes": "",
+            },
+            "evidence": {
+                "roundtrip": [],
+                "shuffle_lockstep": [],
+                "engine_probes": [],
+                "parity_reports": [],
+                "kb_audit": None,
+                "notes": "",
+            },
+            "subsystems": {
+                key: {
+                    "status": "opaque",
+                    "owner": DEFAULT_SUBSYSTEM_OWNERS[key],
+                    "notes": "",
+                }
+                for key in SUBSYSTEM_KEYS
+            },
+        }
+
+    rom_profile: dict[str, Any] = {
+        "mapper": mapper,
+        "revisions": rev_list,
+        "rom_size_bytes": rom_size_bytes,
+    }
+    if len(rev_list) > 1:
+        rom_profile["multi_revision_verified"] = False
     return {
-        "schema": SCHEMA_VERSION,
+        "schema": SCHEMA_V2,
         "slug": slug,
         "name": name.strip(),
         "claimed_level": "none",
         "target_level": target_level,
         "updated": updated,
-        "rom_profile": {
-            "mapper": mapper,
-            "revisions": rev_list,
-            "rom_size_bytes": rom_size_bytes,
-        },
+        "rom_profile": rom_profile,
         "vm_ownership": {
             "owns": [],
             "does_not_own": [],
+            "notes": "",
+            "secondary_vms": [],
+        },
+        "studio": {
+            "viewable": [],
+            "editable": [],
+            "interactive": [],
+            "zero_dead_routes": False,
+            "lore_attributions_exposed": False,
+            "notes": "",
+        },
+        "naming": {
+            "scripts": {"named": 0, "total": 0},
+            "maps": {"named": 0, "total": 0},
+            "audio": {"named": 0, "total": 0},
+            "flags": {"named": 0, "total": 0},
+            "objects": {"named": 0, "total": 0},
+            "grouped_by_area": False,
+            "cdl_unannotated_runs": None,
             "notes": "",
         },
         "evidence": {
@@ -218,16 +396,20 @@ def make_initial_manifest(
             "shuffle_lockstep": [],
             "engine_probes": [],
             "parity_reports": [],
+            "studio_checks": [],
+            "symbol_catalog": [],
+            "frontend_verification": [],
+            "open_opcode_divergences": [],
             "kb_audit": None,
             "notes": "",
         },
         "subsystems": {
             key: {
                 "status": "opaque",
-                "owner": DEFAULT_SUBSYSTEM_OWNERS[key],
+                "owner": DEFAULT_SUBSYSTEM_OWNERS_V2[key],
                 "notes": "",
             }
-            for key in SUBSYSTEM_KEYS
+            for key in SUBSYSTEM_KEYS_V2
         },
     }
 
@@ -264,8 +446,153 @@ def _check_rel_path_list(
     return valid
 
 
+def _check_enum_list(
+    value: Any,
+    field_name: str,
+    allowed: frozenset[str],
+    errors: list[str],
+) -> list[str]:
+    items = _check_str_list(value, field_name, errors)
+    seen: set[str] = set()
+    valid: list[str] = []
+    for idx, item in enumerate(items):
+        if item not in allowed:
+            errors.append(
+                f"{field_name}[{idx}] must be one of {', '.join(sorted(allowed))} (got {item!r})"
+            )
+        elif item in seen:
+            errors.append(f"{field_name}[{idx}] contains duplicate value {item!r}")
+        else:
+            seen.add(item)
+            valid.append(item)
+    return valid
+
+
+def _check_secondary_vms(value: Any, errors: list[str]) -> None:
+    if not isinstance(value, list):
+        errors.append("vm_ownership.secondary_vms must be a list of objects")
+        return
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(value):
+        prefix = f"vm_ownership.secondary_vms[{idx}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{prefix} must be an object")
+            continue
+        unknown = sorted(set(entry.keys()) - SECONDARY_VM_ALLOWED_KEYS)
+        if unknown:
+            errors.append(f"{prefix} has unknown key(s): {', '.join(unknown)}")
+        missing = sorted(SECONDARY_VM_REQUIRED_KEYS - set(entry.keys()))
+        if missing:
+            errors.append(f"{prefix} missing required key(s): {', '.join(missing)}")
+        for str_key in ("id", "name", "dispatcher"):
+            if str_key in entry:
+                val = entry[str_key]
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{prefix}.{str_key} must be a non-empty string")
+        vm_id = entry.get("id")
+        if isinstance(vm_id, str) and vm_id.strip():
+            if vm_id in seen_ids:
+                errors.append(f"{prefix}.id duplicates secondary VM id {vm_id!r}")
+            else:
+                seen_ids.add(vm_id)
+        if "opcode_count" in entry:
+            oc = entry["opcode_count"]
+            if not _is_strict_int(oc) or oc < 0:
+                errors.append(f"{prefix}.opcode_count must be a non-negative integer")
+        for bool_key in ("lifted", "executed_in_runtime"):
+            if bool_key in entry and not isinstance(entry[bool_key], bool):
+                errors.append(f"{prefix}.{bool_key} must be a boolean")
+        if "status" in entry:
+            st = entry["status"]
+            if not isinstance(st, str) or st not in ALLOWED_STATUSES:
+                errors.append(
+                    f"{prefix}.status must be one of {', '.join(STATUS_ORDER)} (got {st!r})"
+                )
+        if "notes" in entry and not isinstance(entry["notes"], str):
+            errors.append(f"{prefix}.notes must be a string")
+
+
+def _check_studio(data: dict[str, Any], errors: list[str]) -> None:
+    if "studio" not in data:
+        errors.append(f"studio is required in {SCHEMA_V2}")
+        return
+    studio = data["studio"]
+    if not isinstance(studio, dict):
+        errors.append("studio must be an object")
+        return
+    unknown = sorted(set(studio.keys()) - STUDIO_ALLOWED_KEYS)
+    if unknown:
+        errors.append(f"studio has unknown key(s): {', '.join(unknown)}")
+    missing = sorted(STUDIO_REQUIRED_KEYS - set(studio.keys()))
+    if missing:
+        errors.append(f"studio missing required key(s): {', '.join(missing)}")
+    if "viewable" in studio:
+        _check_enum_list(studio["viewable"], "studio.viewable", STUDIO_VIEWABLE_VALUES, errors)
+    if "editable" in studio:
+        _check_enum_list(studio["editable"], "studio.editable", STUDIO_EDITABLE_VALUES, errors)
+    if "interactive" in studio:
+        _check_enum_list(
+            studio["interactive"], "studio.interactive", STUDIO_INTERACTIVE_VALUES, errors
+        )
+    if "zero_dead_routes" in studio and not isinstance(studio["zero_dead_routes"], bool):
+        errors.append("studio.zero_dead_routes must be a boolean")
+    if "lore_attributions_exposed" in studio and not isinstance(
+        studio["lore_attributions_exposed"], bool
+    ):
+        errors.append("studio.lore_attributions_exposed must be a boolean")
+    if "notes" in studio and not isinstance(studio["notes"], str):
+        errors.append("studio.notes must be a string")
+
+
+def _check_naming(data: dict[str, Any], errors: list[str]) -> None:
+    if "naming" not in data:
+        errors.append(f"naming is required in {SCHEMA_V2}")
+        return
+    naming = data["naming"]
+    if not isinstance(naming, dict):
+        errors.append("naming must be an object")
+        return
+    unknown = sorted(set(naming.keys()) - NAMING_ALLOWED_KEYS)
+    if unknown:
+        errors.append(f"naming has unknown key(s): {', '.join(unknown)}")
+    missing = sorted(NAMING_REQUIRED_KEYS - set(naming.keys()))
+    if missing:
+        errors.append(f"naming missing required key(s): {', '.join(missing)}")
+    for cat in NAMING_CATEGORIES:
+        if cat not in naming:
+            continue
+        entry = naming[cat]
+        prefix = f"naming.{cat}"
+        if not isinstance(entry, dict):
+            errors.append(f"{prefix} must be an object with 'named' and 'total'")
+            continue
+        extra = sorted(set(entry.keys()) - {"named", "total"})
+        if extra:
+            errors.append(f"{prefix} has unknown key(s): {', '.join(extra)}")
+        req_missing = sorted({"named", "total"} - set(entry.keys()))
+        if req_missing:
+            errors.append(f"{prefix} missing required key(s): {', '.join(req_missing)}")
+            continue
+        named = entry["named"]
+        total = entry["total"]
+        if not _is_strict_int(named) or named < 0:
+            errors.append(f"{prefix}.named must be a non-negative integer")
+        if not _is_strict_int(total) or total < 0:
+            errors.append(f"{prefix}.total must be a non-negative integer")
+        if _is_strict_int(named) and _is_strict_int(total) and named > total:
+            errors.append(f"{prefix}.named ({named}) cannot exceed {prefix}.total ({total})")
+    if "grouped_by_area" in naming and not isinstance(naming["grouped_by_area"], bool):
+        errors.append("naming.grouped_by_area must be a boolean")
+    if "cdl_unannotated_runs" in naming:
+        cdl = naming["cdl_unannotated_runs"]
+        if cdl is not None and (not _is_strict_int(cdl) or cdl < 0):
+            errors.append("naming.cdl_unannotated_runs must be null or a non-negative integer")
+    if "notes" in naming and not isinstance(naming["notes"], str):
+        errors.append("naming.notes must be a string")
+
+
 def _check_schema(data: Any) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
-    """Validate structural schema.
+    """Validate structural schema (v1 or v2).
 
     Returns ``(errors, evidence_paths, parity_report_paths)``.
     """
@@ -276,14 +603,25 @@ def _check_schema(data: Any) -> tuple[list[str], list[tuple[str, str]], list[tup
     if not isinstance(data, dict):
         return (["manifest root must be a JSON object"], [], [])
 
-    unknown_top = sorted(set(data.keys()) - ALLOWED_TOP_KEYS)
+    schema = data.get("schema")
+    if schema not in SUPPORTED_SCHEMAS:
+        errors.append(
+            f"schema must be {SCHEMA_V1!r} or {SCHEMA_V2!r} (got {schema!r})"
+        )
+    is_v2 = schema == SCHEMA_V2
+
+    allowed_top = ALLOWED_TOP_KEYS_V2 if is_v2 else ALLOWED_TOP_KEYS
+    level_order = LEVEL_ORDER_V2 if is_v2 else LEVEL_ORDER
+    level_rank = LEVEL_RANK_V2 if is_v2 else LEVEL_RANK
+    subsystem_keys = SUBSYSTEM_KEYS_V2 if is_v2 else SUBSYSTEM_KEYS
+    subsystem_key_set = SUBSYSTEM_KEY_SET_V2 if is_v2 else SUBSYSTEM_KEY_SET
+    allowed_rp = ALLOWED_ROM_PROFILE_KEYS_V2 if is_v2 else ALLOWED_ROM_PROFILE_KEYS
+    allowed_vo = ALLOWED_VM_OWNERSHIP_KEYS_V2 if is_v2 else ALLOWED_VM_OWNERSHIP_KEYS
+    allowed_ev = ALLOWED_EVIDENCE_KEYS_V2 if is_v2 else ALLOWED_EVIDENCE_KEYS
+
+    unknown_top = sorted(set(data.keys()) - allowed_top)
     if unknown_top:
         errors.append(f"unknown top-level key(s): {', '.join(unknown_top)}")
-
-    if data.get("schema") != SCHEMA_VERSION:
-        errors.append(
-            f"schema must be {SCHEMA_VERSION!r} (got {data.get('schema')!r})"
-        )
 
     slug = data.get("slug")
     if not isinstance(slug, str) or not SLUG_RE.match(slug):
@@ -294,16 +632,16 @@ def _check_schema(data: Any) -> tuple[list[str], list[tuple[str, str]], list[tup
         errors.append("name must be a non-empty string")
 
     claimed = data.get("claimed_level")
-    if not isinstance(claimed, str) or claimed not in LEVEL_RANK:
+    if not isinstance(claimed, str) or claimed not in level_rank:
         errors.append(
-            f"claimed_level must be one of {', '.join(LEVEL_ORDER)} (got {claimed!r})"
+            f"claimed_level must be one of {', '.join(level_order)} (got {claimed!r})"
         )
 
     if "target_level" in data:
         target = data["target_level"]
-        if not isinstance(target, str) or target not in LEVEL_RANK:
+        if not isinstance(target, str) or target not in level_rank:
             errors.append(
-                f"target_level must be one of {', '.join(LEVEL_ORDER)} (got {target!r})"
+                f"target_level must be one of {', '.join(level_order)} (got {target!r})"
             )
 
     if "updated" in data:
@@ -316,7 +654,7 @@ def _check_schema(data: Any) -> tuple[list[str], list[tuple[str, str]], list[tup
         if not isinstance(rp, dict):
             errors.append("rom_profile must be an object")
         else:
-            unknown_rp = sorted(set(rp.keys()) - ALLOWED_ROM_PROFILE_KEYS)
+            unknown_rp = sorted(set(rp.keys()) - allowed_rp)
             if unknown_rp:
                 errors.append(f"rom_profile has unknown key(s): {', '.join(unknown_rp)}")
             if "mapper" in rp and not isinstance(rp["mapper"], str):
@@ -327,13 +665,17 @@ def _check_schema(data: Any) -> tuple[list[str], list[tuple[str, str]], list[tup
                 rsb = rp["rom_size_bytes"]
                 if not _is_strict_int(rsb) or rsb < 0:
                     errors.append("rom_profile.rom_size_bytes must be a non-negative integer")
+            if is_v2 and "multi_revision_verified" in rp and not isinstance(
+                rp["multi_revision_verified"], bool
+            ):
+                errors.append("rom_profile.multi_revision_verified must be a boolean")
 
     if "vm_ownership" in data:
         vo = data["vm_ownership"]
         if not isinstance(vo, dict):
             errors.append("vm_ownership must be an object")
         else:
-            unknown_vo = sorted(set(vo.keys()) - ALLOWED_VM_OWNERSHIP_KEYS)
+            unknown_vo = sorted(set(vo.keys()) - allowed_vo)
             if unknown_vo:
                 errors.append(f"vm_ownership has unknown key(s): {', '.join(unknown_vo)}")
             if "owns" in vo:
@@ -350,18 +692,41 @@ def _check_schema(data: Any) -> tuple[list[str], list[tuple[str, str]], list[tup
                     )
                 else:
                     evidence_paths.append(("vm_ownership.hook_catalog", hc))
+            if is_v2:
+                if "secondary_vms" not in vo:
+                    errors.append(f"vm_ownership.secondary_vms is required in {SCHEMA_V2}")
+                else:
+                    _check_secondary_vms(vo["secondary_vms"], errors)
+    elif is_v2:
+        errors.append(f"vm_ownership is required in {SCHEMA_V2}")
+
+    if is_v2:
+        _check_studio(data, errors)
+        _check_naming(data, errors)
 
     if "evidence" in data:
         ev = data["evidence"]
         if not isinstance(ev, dict):
             errors.append("evidence must be an object")
         else:
-            unknown_ev = sorted(set(ev.keys()) - ALLOWED_EVIDENCE_KEYS)
+            unknown_ev = sorted(set(ev.keys()) - allowed_ev)
             if unknown_ev:
                 errors.append(f"evidence has unknown key(s): {', '.join(unknown_ev)}")
             for list_key in ("roundtrip", "shuffle_lockstep", "engine_probes"):
                 if list_key in ev:
                     _check_rel_path_list(ev[list_key], f"evidence.{list_key}", errors, evidence_paths)
+            if is_v2:
+                for list_key in ("studio_checks", "symbol_catalog", "frontend_verification"):
+                    if list_key in ev:
+                        _check_rel_path_list(
+                            ev[list_key], f"evidence.{list_key}", errors, evidence_paths
+                        )
+                if "open_opcode_divergences" in ev:
+                    _check_str_list(
+                        ev["open_opcode_divergences"],
+                        "evidence.open_opcode_divergences",
+                        errors,
+                    )
             if "parity_reports" in ev:
                 pr_items = _check_rel_path_list(
                     ev["parity_reports"], "evidence.parity_reports", errors, evidence_paths
@@ -383,13 +748,13 @@ def _check_schema(data: Any) -> tuple[list[str], list[tuple[str, str]], list[tup
     if not isinstance(subs, dict):
         errors.append("subsystems must be an object")
     else:
-        missing = [k for k in SUBSYSTEM_KEYS if k not in subs]
+        missing = [k for k in subsystem_keys if k not in subs]
         if missing:
             errors.append(f"subsystems missing required key(s): {', '.join(missing)}")
-        extra = sorted(set(subs.keys()) - SUBSYSTEM_KEY_SET)
+        extra = sorted(set(subs.keys()) - subsystem_key_set)
         if extra:
             errors.append(f"subsystems has unknown key(s): {', '.join(extra)}")
-        for key in SUBSYSTEM_KEYS:
+        for key in subsystem_keys:
             if key not in subs:
                 continue
             entry = subs[key]
@@ -447,17 +812,29 @@ def _check_min_status(
 
 
 def evaluate_gates(data: dict[str, Any]) -> dict[str, list[str]]:
-    """Return unmet gate messages for each level ``L0``..``L6``."""
+    """Return unmet gate messages for each level in the manifest's ladder."""
+    is_v2 = _is_v2(data)
+    level_order = _level_order(data)
     rp = data.get("rom_profile") or {}
     vo = data.get("vm_ownership") or {}
     ev = data.get("evidence") or {}
+    studio = data.get("studio") or {}
+    naming = data.get("naming") or {}
 
-    unmet: dict[str, list[str]] = {lvl: [] for lvl in LEVEL_ORDER if lvl != "none"}
+    viewable = set(studio.get("viewable") or [])
+    editable = set(studio.get("editable") or [])
+    interactive = set(studio.get("interactive") or [])
+    secondary_vms = list(vo.get("secondary_vms") or [])
+    open_divergences = list(ev.get("open_opcode_divergences") or [])
+    has_palette_asset = any(_status_of(data, k) != "n/a" for k in PALETTE_SUBSYSTEMS_V2)
+
+    unmet: dict[str, list[str]] = {lvl: [] for lvl in level_order if lvl != "none"}
 
     # L0: Container / Identity
     if not str(rp.get("mapper", "")).strip():
         unmet["L0"].append("rom_profile.mapper must be set")
-    if not rp.get("revisions"):
+    revisions = rp.get("revisions") or []
+    if not revisions:
         unmet["L0"].append("rom_profile.revisions must list at least one revision")
     if not _is_strict_int(rp.get("rom_size_bytes", 0)) or rp.get("rom_size_bytes", 0) <= 0:
         unmet["L0"].append("rom_profile.rom_size_bytes must be > 0")
@@ -466,15 +843,21 @@ def evaluate_gates(data: dict[str, Any]) -> dict[str, list[str]]:
             "evidence.roundtrip must reference byte-exact pack(lift(rom)) == rom proof"
         )
 
-    # L1: Tables, Text & Lore (lore is optional)
+    # L1: Tables, Text, Palettes & Lore (lore is optional)
     for key in L1_SUBSYSTEMS:
         msg = _check_min_status(data, key, "decoded", allow_na=True)
         if msg:
             unmet["L1"].append(msg)
     if all(_status_of(data, k) == "n/a" for k in L1_SUBSYSTEMS):
         unmet["L1"].append("at least one of tables, text must not be 'n/a'")
+    if is_v2:
+        for key in L1_SUBSYSTEMS:
+            if _status_of(data, key) != "n/a" and key not in viewable:
+                unmet["L1"].append(
+                    f"studio.viewable must include '{key}' while subsystem '{key}' is active"
+                )
 
-    # L2a: Assets & World (Decoded / Viewable)
+    # L2a: Assets & World (Decoded & Viewable in Studio)
     for key in L2_SUBSYSTEMS:
         msg = _check_min_status(data, key, "decoded", allow_na=True)
         if msg:
@@ -483,20 +866,55 @@ def evaluate_gates(data: dict[str, Any]) -> dict[str, list[str]]:
         unmet["L2a"].append(
             f"at least one of {', '.join(L2_SUBSYSTEMS)} must not be 'n/a'"
         )
+    if is_v2:
+        for key in L2A_VIEWABLE_SUBSYSTEMS_V2:
+            if _status_of(data, key) != "n/a" and key not in viewable:
+                unmet["L2a"].append(
+                    f"studio.viewable must include '{key}' while subsystem '{key}' is active"
+                )
+        if has_palette_asset and "palettes" not in viewable:
+            unmet["L2a"].append(
+                "studio.viewable must include 'palettes' while tiles, sprites, or maps are active"
+            )
+        if studio.get("zero_dead_routes") is not True:
+            unmet["L2a"].append("studio.zero_dead_routes must be true")
+        if not ev.get("studio_checks"):
+            unmet["L2a"].append(
+                "evidence.studio_checks must reference Studio viewer/route verification"
+            )
 
-    # L2b: Assets & World (Editable / Repackable)
-    for key in L2_SUBSYSTEMS:
+    # L2b: Assets & World (Editable & Repackable End-to-End)
+    l2b_keys = L2B_EDITABLE_SUBSYSTEMS_V2 if is_v2 else L2_SUBSYSTEMS
+    for key in l2b_keys:
         msg = _check_min_status(data, key, "editable", allow_na=True)
         if msg:
             unmet["L2b"].append(msg)
+    if is_v2:
+        for key in L2B_EDITABLE_SUBSYSTEMS_V2:
+            if _status_of(data, key) != "n/a" and key not in editable:
+                unmet["L2b"].append(
+                    f"studio.editable must include '{key}' while subsystem '{key}' is active"
+                )
+        if has_palette_asset and "palettes" not in editable:
+            unmet["L2b"].append(
+                "studio.editable must include 'palettes' while tiles, sprites, or maps are active"
+            )
+        if not ev.get("studio_checks"):
+            unmet["L2b"].append(
+                "evidence.studio_checks must reference end-to-end Studio edit/pack verification"
+            )
 
     # L3a: Script VM (Syntactic)
     msg = _check_min_status(data, "dialogue_vm", "editable", allow_na=True)
     if msg:
         unmet["L3a"].append(msg)
-
-    # L3b: Script VM (Semantic)
     vm_status = _status_of(data, "dialogue_vm")
+    if is_v2 and vm_status != "n/a" and "scripts" not in editable:
+        unmet["L3a"].append(
+            "studio.editable must include 'scripts' while subsystem 'dialogue_vm' is active"
+        )
+
+    # L3b: Script VM (Semantic, Secondary VMs & Naming)
     owns = vo.get("owns") or []
     does_not_own = vo.get("does_not_own") or []
     vm_notes = str(vo.get("notes", "")).strip()
@@ -511,6 +929,33 @@ def evaluate_gates(data: dict[str, Any]) -> dict[str, list[str]]:
         unmet["L3b"].append(
             "vm_ownership.notes must summarize the VM boundary (or note absence of a VM)"
         )
+    if is_v2:
+        for vm in secondary_vms:
+            st = vm["status"]
+            if st == "n/a":
+                continue
+            vm_id = vm["id"]
+            if vm["lifted"] is not True:
+                unmet["L3b"].append(
+                    f"secondary VM '{vm_id}' must have lifted=true"
+                )
+            if STATUS_RANK[st] < STATUS_RANK["decoded"]:
+                unmet["L3b"].append(
+                    f"secondary VM '{vm_id}' status is '{st}' (requires >= 'decoded')"
+                )
+        scripts_total = naming["scripts"]["total"]
+        flags_total = naming["flags"]["total"]
+        if (scripts_total > 0 or flags_total > 0) and not ev.get("symbol_catalog"):
+            unmet["L3b"].append(
+                "evidence.symbol_catalog must reference a readable symbol catalog when scripts or flags exist"
+            )
+        for cat in L3B_NAMING_CATEGORIES:
+            named = naming[cat]["named"]
+            total = naming[cat]["total"]
+            if total > 0 and named * 2 < total:
+                unmet["L3b"].append(
+                    f"naming.{cat} is {named}/{total} (requires >= 50% readable names for L3b)"
+                )
 
     # L4: Relocation & Mods
     for key in L4_RELOC_SUBSYSTEMS:
@@ -520,6 +965,10 @@ def evaluate_gates(data: dict[str, Any]) -> dict[str, list[str]]:
     if not ev.get("shuffle_lockstep"):
         unmet["L4"].append(
             "evidence.shuffle_lockstep must reference relocation/shuffle lockstep proof"
+        )
+    if is_v2 and len(revisions) > 1 and rp.get("multi_revision_verified") is not True:
+        unmet["L4"].append(
+            f"rom_profile.multi_revision_verified must be true when {len(revisions)} revisions are declared"
         )
 
     # L5: Engine & Behavior (65C816 outside the script VM)
@@ -532,6 +981,17 @@ def evaluate_gates(data: dict[str, Any]) -> dict[str, list[str]]:
         unmet["L5"].append(
             "evidence.engine_probes must reference execution-probe or differential-trace evidence"
         )
+    if is_v2:
+        for vm in secondary_vms:
+            st = vm["status"]
+            if st != "n/a" and st != "verified":
+                unmet["L5"].append(
+                    f"secondary VM '{vm['id']}' status is '{st}' (requires 'verified')"
+                )
+        if open_divergences:
+            unmet["L5"].append(
+                f"evidence.open_opcode_divergences must be empty ({len(open_divergences)} open)"
+            )
 
     # L6: Portable Runtime Parity
     for key in ("runtime_bundle", "runtime_core"):
@@ -546,6 +1006,63 @@ def evaluate_gates(data: dict[str, Any]) -> dict[str, list[str]]:
         unmet["L6"].append(
             "evidence.parity_reports must reference at least one sozo-parity-report/1 file"
         )
+    if is_v2:
+        for vm in secondary_vms:
+            st = vm["status"]
+            if st == "n/a":
+                continue
+            vm_id = vm["id"]
+            if st != "verified":
+                unmet["L6"].append(
+                    f"secondary VM '{vm_id}' status is '{st}' (requires 'verified')"
+                )
+            if vm["executed_in_runtime"] is not True:
+                unmet["L6"].append(
+                    f"secondary VM '{vm_id}' must have executed_in_runtime=true"
+                )
+        if open_divergences:
+            unmet["L6"].append(
+                f"evidence.open_opcode_divergences must be empty ({len(open_divergences)} open)"
+            )
+        for cat in NAMING_CATEGORIES:
+            named = naming[cat]["named"]
+            total = naming[cat]["total"]
+            if total > 0 and named != total:
+                unmet["L6"].append(
+                    f"naming.{cat} is {named}/{total} (requires 100% readable names for L6)"
+                )
+        if (
+            naming["scripts"]["total"] > 0 or naming["maps"]["total"] > 0
+        ) and naming["grouped_by_area"] is not True:
+            unmet["L6"].append(
+                "naming.grouped_by_area must be true when scripts or maps exist"
+            )
+        for feature in STUDIO_INTERACTIVE_ORDER:
+            if feature not in interactive:
+                unmet["L6"].append(f"studio.interactive must include '{feature}'")
+        if studio.get("zero_dead_routes") is not True:
+            unmet["L6"].append("studio.zero_dead_routes must be true")
+        if not ev.get("studio_checks"):
+            unmet["L6"].append(
+                "evidence.studio_checks must reference Studio parity verification"
+            )
+        if (
+            _status_of(data, "lore") not in ("opaque", "n/a")
+            and studio.get("lore_attributions_exposed") is not True
+        ):
+            unmet["L6"].append(
+                "studio.lore_attributions_exposed must be true when subsystem 'lore' is active"
+            )
+
+        # L7: Playable Native Frontend
+        for key in L7_SUBSYSTEMS_V2:
+            msg = _check_min_status(data, key, "verified", allow_na=False)
+            if msg:
+                unmet["L7"].append(msg)
+        if not ev.get("frontend_verification"):
+            unmet["L7"].append(
+                "evidence.frontend_verification must reference playable frontend verification"
+            )
 
     return unmet
 
@@ -553,10 +1070,10 @@ def evaluate_gates(data: dict[str, Any]) -> dict[str, list[str]]:
 def compute_effective_level(unmet_by_level: dict[str, list[str]]) -> str:
     """Return the highest contiguous level satisfied starting from ``L0``."""
     effective = "none"
-    for lvl in LEVEL_ORDER:
+    for lvl in LEVEL_ORDER_V2:
         if lvl == "none":
             continue
-        if unmet_by_level[lvl]:
+        if lvl not in unmet_by_level or unmet_by_level[lvl]:
             break
         effective = lvl
     return effective
@@ -564,15 +1081,18 @@ def compute_effective_level(unmet_by_level: dict[str, list[str]]) -> str:
 
 def compute_readiness(data: dict[str, Any], effective_level: str) -> dict[str, bool]:
     """Compute goal readiness flags from effective level and subsystem status."""
-    rank = LEVEL_RANK[effective_level]
+    rank = LEVEL_RANK_V2[effective_level]
     text_status = _status_of(data, "text")
     text_editable = text_status in STATUS_RANK and STATUS_RANK[text_status] >= STATUS_RANK["editable"]
-    return {
-        "localization": rank >= LEVEL_RANK["L1"] and (text_editable or text_status == "n/a"),
-        "studio": rank >= LEVEL_RANK["L2b"],
-        "rom_hack": rank >= LEVEL_RANK["L4"],
-        "native_port": rank >= LEVEL_RANK["L5"],
+    readiness = {
+        "localization": rank >= LEVEL_RANK_V2["L1"] and (text_editable or text_status == "n/a"),
+        "studio": rank >= LEVEL_RANK_V2["L2b"],
+        "rom_hack": rank >= LEVEL_RANK_V2["L4"],
+        "native_port": rank >= LEVEL_RANK_V2["L5"],
     }
+    if _is_v2(data):
+        readiness["playable_frontend"] = rank >= LEVEL_RANK_V2["L7"]
+    return readiness
 
 
 def _check_strict_evidence(
@@ -639,14 +1159,14 @@ def validate_manifest(
     effective = compute_effective_level(unmet)
     claimed = raw["claimed_level"]
     claim_errors: list[str] = []
-    if LEVEL_RANK[claimed] > LEVEL_RANK[effective]:
+    if LEVEL_RANK_V2[claimed] > LEVEL_RANK_V2[effective]:
         claim_errors.append(
             f"claimed_level '{claimed}' exceeds effective level '{effective}'"
         )
-        for lvl in LEVEL_ORDER:
+        for lvl in _level_order(raw):
             if lvl == "none":
                 continue
-            if LEVEL_RANK[lvl] <= LEVEL_RANK[claimed] and unmet[lvl]:
+            if LEVEL_RANK_V2[lvl] <= LEVEL_RANK_V2[claimed] and unmet[lvl]:
                 for msg in unmet[lvl]:
                     claim_errors.append(f"  [{lvl}] {msg}")
 
@@ -674,23 +1194,90 @@ def render_markdown_block(data: dict[str, Any]) -> str:
     readiness_str = " | ".join(
         f"{k}: {'yes' if v else 'no'}" for k, v in readiness.items()
     )
+    subsystem_keys = _subsystem_keys(data)
     counts = {s: 0 for s in STATUS_ORDER}
-    for key in SUBSYSTEM_KEYS:
+    for key in subsystem_keys:
         counts[_status_of(data, key)] += 1
     counts_str = ", ".join(f"{s}: {counts[s]}" for s in STATUS_ORDER if counts[s] > 0)
 
-    lines = [
-        README_START_MARKER,
-        f"**Claimed level:** `{claimed}` | **Effective level:** `{effective}` | **Target:** `{target}`",
-        "",
-        f"**Readiness:** {readiness_str}",
-        "",
-        f"**Subsystems ({len(SUBSYSTEM_KEYS)}):** {counts_str}",
-        "",
-        "| Subsystem | Status | Owner | Notes |",
-        "| :--- | :--- | :--- | :--- |",
-    ]
-    for key in SUBSYSTEM_KEYS:
+    if not _is_v2(data):
+        lines = [
+            README_START_MARKER,
+            f"**Claimed level:** `{claimed}` | **Effective level:** `{effective}` | **Target:** `{target}`",
+            "",
+            f"**Readiness:** {readiness_str}",
+            "",
+            f"**Subsystems ({len(subsystem_keys)}):** {counts_str}",
+            "",
+            "| Subsystem | Status | Owner | Notes |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+    else:
+        studio = data["studio"]
+        naming = data["naming"]
+        secondary_vms = data["vm_ownership"]["secondary_vms"]
+        divergences = (data.get("evidence") or {}).get("open_opcode_divergences") or []
+
+        view_items = sorted(studio["viewable"])
+        edit_items = sorted(studio["editable"])
+        inter_items = [k for k in STUDIO_INTERACTIVE_ORDER if k in studio["interactive"]]
+        studio_summary = (
+            f"viewable {len(view_items)} ({', '.join(view_items) if view_items else 'none'})"
+            f" | editable {len(edit_items)} ({', '.join(edit_items) if edit_items else 'none'})"
+            f" | interactive {len(inter_items)}/{len(STUDIO_INTERACTIVE_ORDER)}"
+            f" ({', '.join(inter_items) if inter_items else 'none'})"
+            f" | zero dead routes: {'yes' if studio['zero_dead_routes'] else 'no'}"
+            f" | lore attributions: {'yes' if studio['lore_attributions_exposed'] else 'no'}"
+        )
+
+        naming_parts = []
+        for cat in NAMING_CATEGORIES:
+            named = naming[cat]["named"]
+            total = naming[cat]["total"]
+            if total > 0:
+                pct = (named * 100) // total
+                naming_parts.append(f"{cat}: {named}/{total} ({pct}%)")
+            else:
+                naming_parts.append(f"{cat}: 0/0")
+        cdl_runs = naming["cdl_unannotated_runs"]
+        cdl_str = "n/a" if cdl_runs is None else str(cdl_runs)
+        naming_summary = (
+            " | ".join(naming_parts)
+            + f" | grouped by area: {'yes' if naming['grouped_by_area'] else 'no'}"
+            + f" | CDL unannotated runs: {cdl_str}"
+        )
+
+        if not secondary_vms:
+            svm_summary = "none"
+        else:
+            active_vms = [vm for vm in secondary_vms if vm["status"] != "n/a"]
+            lifted_vms = sum(1 for vm in active_vms if vm["lifted"])
+            verified_vms = sum(1 for vm in active_vms if vm["status"] == "verified")
+            exec_vms = sum(1 for vm in active_vms if vm["executed_in_runtime"])
+            svm_summary = (
+                f"{len(secondary_vms)} total ({len(active_vms)} active: "
+                f"{lifted_vms} lifted, {verified_vms} verified, {exec_vms} executed in runtime)"
+            )
+
+        lines = [
+            README_START_MARKER,
+            f"**Schema:** `{SCHEMA_V2}` (`L0`–`L7`) | **Claimed level:** `{claimed}` | **Effective level:** `{effective}` | **Target:** `{target}`",
+            "",
+            f"**Readiness:** {readiness_str}",
+            "",
+            f"**Studio parity:** {studio_summary}",
+            "",
+            f"**Naming coverage:** {naming_summary}",
+            "",
+            f"**Secondary VMs:** {svm_summary} | **Open opcode divergences:** {len(divergences)}",
+            "",
+            f"**Subsystems ({len(subsystem_keys)}):** {counts_str}",
+            "",
+            "| Subsystem | Status | Owner | Notes |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+
+    for key in subsystem_keys:
         entry = data["subsystems"][key]
         status = entry["status"]
         owner = entry["owner"]
@@ -725,6 +1312,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             rom_size_bytes=args.rom_size,
             revisions=revisions,
             target_level=args.target,
+            schema=args.schema,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -779,23 +1367,31 @@ def _cmd_summary(args: argparse.Namespace) -> int:
 
         status_counts = {s: 0 for s in STATUS_ORDER}
         owner_counts: dict[str, int] = {}
-        for key in SUBSYSTEM_KEYS:
+        for key in _subsystem_keys(data):
             st = _status_of(data, key)
             ow = str(data["subsystems"][key]["owner"])
             status_counts[st] += 1
             owner_counts[ow] = owner_counts.get(ow, 0) + 1
 
         unmet_gates: list[dict[str, str]] = []
-        for lvl in LEVEL_ORDER:
+        for lvl in _level_order(data):
             if lvl == "none":
                 continue
-            if LEVEL_RANK[lvl] <= LEVEL_RANK[target]:
+            if LEVEL_RANK_V2[lvl] <= LEVEL_RANK_V2[target]:
                 for msg in unmet[lvl]:
                     unmet_gates.append({"level": lvl, "message": msg})
+        if not _is_v2(data) and target == "L7":
+            unmet_gates.append(
+                {
+                    "level": "L7",
+                    "message": f"manifest uses {SCHEMA_V1}; migrate to {SCHEMA_V2} to evaluate L7",
+                }
+            )
 
         records.append(
             {
                 "path": raw_path,
+                "schema": data["schema"],
                 "slug": data["slug"],
                 "name": data["name"],
                 "claimed_level": data["claimed_level"],
@@ -823,26 +1419,37 @@ def _cmd_summary(args: argparse.Namespace) -> int:
         return 0
 
     if args.format == "markdown":
-        lines = [
-            f"| Slug | Name | Claimed | Effective | Target ({target}) | Localization | Studio | ROM Hack | Native Port | Unmet Gates |",
-            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-        ]
+        has_frontend = any("playable_frontend" in rec["readiness"] for rec in records)
+        if has_frontend:
+            lines = [
+                f"| Slug | Name | Claimed | Effective | Target ({target}) | Localization | Studio | ROM Hack | Native Port | Playable Frontend | Unmet Gates |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        else:
+            lines = [
+                f"| Slug | Name | Claimed | Effective | Target ({target}) | Localization | Studio | ROM Hack | Native Port | Unmet Gates |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
         for rec in records:
             r = rec["readiness"]
             reached = (
                 "met"
-                if LEVEL_RANK[rec["effective_level"]] >= LEVEL_RANK[target]
+                if LEVEL_RANK_V2[rec["effective_level"]] >= LEVEL_RANK_V2[target]
                 else f"{len(rec['unmet_gates'])} remaining"
             )
-            lines.append(
+            row = (
                 f"| `{rec['slug']}` | {_escape_md_cell(rec['name'])} | `{rec['claimed_level']}` "
                 f"| `{rec['effective_level']}` | {reached} "
                 f"| {'yes' if r['localization'] else 'no'} "
                 f"| {'yes' if r['studio'] else 'no'} "
                 f"| {'yes' if r['rom_hack'] else 'no'} "
                 f"| {'yes' if r['native_port'] else 'no'} "
-                f"| {len(rec['unmet_gates'])} |"
             )
+            if has_frontend:
+                pf = r.get("playable_frontend")
+                row += f"| {'n/a' if pf is None else ('yes' if pf else 'no')} "
+            row += f"| {len(rec['unmet_gates'])} |"
+            lines.append(row)
         for rec in records:
             if rec["unmet_gates"]:
                 lines.append("")
@@ -923,11 +1530,11 @@ def _cmd_render(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Manage Sozo lifting milestone manifests (sozo-lift-status/1)."
+        description="Manage Sozo lifting milestone manifests (sozo-lift-status/2 and legacy v1)."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Create a starter sozo-lift-status/1 manifest.")
+    p_init = sub.add_parser("init", help="Create a starter lift-status manifest (default: v2).")
     p_init.add_argument("--slug", required=True, help="Lowercase game/plugin slug.")
     p_init.add_argument("--name", required=True, help="Human-readable display name.")
     p_init.add_argument("--out", default=None, help="Output JSON path (default: stdout).")
@@ -940,7 +1547,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--revision", action="append", default=[], help="Supported revision tag (repeatable)."
     )
     p_init.add_argument(
-        "--target", choices=LEVEL_ORDER, default="L6", help="Target level (default: L6)."
+        "--schema",
+        type=int,
+        choices=(1, 2),
+        default=2,
+        help="Manifest schema version: 2 (default, L0-L7) or 1 (legacy, L0-L6).",
+    )
+    p_init.add_argument(
+        "--target", choices=LEVEL_ORDER_V2, default="L6", help="Target level (default: L6)."
     )
     p_init.set_defaults(func=_cmd_init)
 
@@ -956,7 +1570,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum = sub.add_parser("summary", help="Summarize lifting level, readiness, and unmet gates.")
     p_sum.add_argument("manifests", nargs="+", help="Path(s) to lift-status.json.")
     p_sum.add_argument(
-        "--target", choices=LEVEL_ORDER, default="L6", help="Target level for gate gaps (default: L6)."
+        "--target", choices=LEVEL_ORDER_V2, default="L6", help="Target level for gate gaps (default: L6)."
     )
     p_sum.add_argument(
         "--format",

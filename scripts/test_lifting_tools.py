@@ -1,4 +1,4 @@
-"""Unit tests for Sozo's L0-L6 lifting milestone scripts.
+"""Unit tests for Sozo's L0-L7 lifting milestone scripts.
 
 All fixtures are strictly synthetic and created inside temporary directories.
 """
@@ -54,6 +54,7 @@ def _make_full_l6_manifest(slug: str = "demo_rpg") -> dict:
         rom_size_bytes=0x200000,
         revisions=[f"{slug}-1.0"],
         updated="2026-06-01",
+        schema=1,
     )
     m["claimed_level"] = "L6"
     m["vm_ownership"] = {
@@ -104,7 +105,9 @@ def _materialize_evidence(root: Path, *, parity_verdict: str = "PASS") -> None:
 
 class LiftStatusTests(unittest.TestCase):
     def test_init_stdout_and_file_force(self) -> None:
-        res = _run_script("lift_status.py", "init", "--slug", "alpha_quest", "--name", "Alpha Quest")
+        res = _run_script(
+            "lift_status.py", "init", "--slug", "alpha_quest", "--name", "Alpha Quest", "--schema", "1"
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
         self.assertEqual(data["schema"], "sozo-lift-status/1")
@@ -120,6 +123,8 @@ class LiftStatusTests(unittest.TestCase):
                 "alpha_quest",
                 "--name",
                 "Alpha Quest",
+                "--schema",
+                "1",
                 "--out",
                 str(out),
             )
@@ -134,6 +139,8 @@ class LiftStatusTests(unittest.TestCase):
                 "alpha_quest",
                 "--name",
                 "Alpha Quest 2",
+                "--schema",
+                "1",
                 "--out",
                 str(out),
             )
@@ -147,6 +154,8 @@ class LiftStatusTests(unittest.TestCase):
                 "alpha_quest",
                 "--name",
                 "Alpha Quest 2",
+                "--schema",
+                "1",
                 "--out",
                 str(out),
                 "--force",
@@ -159,7 +168,7 @@ class LiftStatusTests(unittest.TestCase):
             self.assertEqual(rv.returncode, 0, rv.stderr)
 
     def test_schema_rejections(self) -> None:
-        base = lift_status.make_initial_manifest("demo_rpg", "Demo RPG")
+        base = lift_status.make_initial_manifest("demo_rpg", "Demo RPG", schema=1)
         cases: list[tuple[str, dict]] = []
 
         bad_schema = json.loads(json.dumps(base))
@@ -284,7 +293,12 @@ class LiftStatusTests(unittest.TestCase):
             root = Path(tmp)
             # L1 manifest with editable text -> localization ready only.
             m_l1 = lift_status.make_initial_manifest(
-                "loc_game", "Loc Game", mapper="LoROM", rom_size_bytes=0x80000, revisions=["1.0"]
+                "loc_game",
+                "Loc Game",
+                mapper="LoROM",
+                rom_size_bytes=0x80000,
+                revisions=["1.0"],
+                schema=1,
             )
             m_l1["evidence"]["roundtrip"] = ["rt.md"]
             m_l1["subsystems"]["tables"]["status"] = "decoded"
@@ -318,7 +332,7 @@ class LiftStatusTests(unittest.TestCase):
     def test_render_update_and_check_readme(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            m = lift_status.make_initial_manifest("render_game", "Render Game")
+            m = lift_status.make_initial_manifest("render_game", "Render Game", schema=1)
             mp = _write_json(root / "lift-status.json", m)
             readme = root / "README.md"
             readme.write_text(
@@ -794,6 +808,13 @@ class NewPluginIntegrationTests(unittest.TestCase):
             self.assertTrue(manifest_path.is_file())
             self.assertTrue(spec_path.is_file())
 
+            manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest_obj["schema"], "sozo-lift-status/2")
+            self.assertEqual(
+                set(manifest_obj["subsystems"].keys()), set(lift_status.SUBSYSTEM_KEYS_V2)
+            )
+            self.assertEqual(len(manifest_obj["subsystems"]), 20)
+
             rv = _run_script("lift_status.py", "validate", str(manifest_path), "--strict")
             self.assertEqual(rv.returncode, 0, rv.stderr)
 
@@ -834,6 +855,415 @@ class NewPluginIntegrationTests(unittest.TestCase):
                 content = f.read_text(encoding="utf-8")
                 self.assertNotIn(str(Path.home()), content)
                 self.assertNotIn(str(out), content)
+
+
+def _make_full_l7_manifest(slug: str = "demo_rpg_v2") -> dict:
+    m = lift_status.make_initial_manifest(
+        slug,
+        "Demo RPG V2",
+        mapper="HiROM",
+        rom_size_bytes=0x200000,
+        revisions=[f"{slug}-us-1.0", f"{slug}-jp-1.0"],
+        target_level="L7",
+        updated="2026-06-01",
+        schema=2,
+    )
+    m["claimed_level"] = "L7"
+    m["rom_profile"]["multi_revision_verified"] = True
+    m["vm_ownership"] = {
+        "owns": ["dialogue text flow", "flag checks", "branch prompts"],
+        "does_not_own": ["actor AI", "collision math", "combat RNG"],
+        "notes": "Script VM handles dialogue and event prompts; physics/AI stay native.",
+        "hook_catalog": "docs/vm-hooks.md",
+        "secondary_vms": [
+            {
+                "id": "enemy_ai",
+                "name": "Enemy AI VM",
+                "dispatcher": "$82:9400",
+                "opcode_count": 24,
+                "lifted": True,
+                "executed_in_runtime": True,
+                "status": "verified",
+                "notes": "Verified via differential traces.",
+            }
+        ],
+    }
+    m["studio"] = {
+        "viewable": ["tables", "text", "maps", "sprites", "audio", "palettes", "fonts"],
+        "editable": [
+            "tables",
+            "text",
+            "maps",
+            "collision",
+            "descriptors",
+            "tiles",
+            "sprites",
+            "audio",
+            "palettes",
+            "scripts",
+        ],
+        "interactive": ["play_at_selection", "cross_refs", "research_seeds", "port_view"],
+        "zero_dead_routes": True,
+        "lore_attributions_exposed": False,
+        "notes": "All routes checked.",
+    }
+    m["naming"] = {
+        "scripts": {"named": 100, "total": 100},
+        "maps": {"named": 20, "total": 20},
+        "audio": {"named": 15, "total": 15},
+        "flags": {"named": 40, "total": 40},
+        "objects": {"named": 30, "total": 30},
+        "grouped_by_area": True,
+        "cdl_unannotated_runs": 128,
+        "notes": "Clean-room naming complete; CDL backlog tracked separately.",
+    }
+    m["evidence"] = {
+        "roundtrip": ["docs/roundtrip.md"],
+        "shuffle_lockstep": ["docs/shuffle.md"],
+        "engine_probes": ["docs/probes.md"],
+        "parity_reports": ["parity/scene.report.json"],
+        "studio_checks": ["docs/studio-checks.md"],
+        "symbol_catalog": ["docs/symbols.json"],
+        "frontend_verification": ["docs/frontend.md"],
+        "open_opcode_divergences": [],
+        "kb_audit": "docs/kb-audit.json",
+        "notes": "All checks passing.",
+    }
+    for key in lift_status.SUBSYSTEM_KEYS_V2:
+        m["subsystems"][key]["status"] = "verified"
+    m["subsystems"]["tables"]["status"] = "relocatable"
+    m["subsystems"]["text"]["status"] = "relocatable"
+    m["subsystems"]["lore"]["status"] = "opaque"
+    m["subsystems"]["maps"]["status"] = "relocatable"
+    m["subsystems"]["tiles"]["status"] = "relocatable"
+    m["subsystems"]["sprites"]["status"] = "relocatable"
+    m["subsystems"]["audio"]["status"] = "relocatable"
+    return m
+
+
+def _materialize_evidence_v2(root: Path, *, parity_verdict: str = "PASS") -> None:
+    _materialize_evidence(root, parity_verdict=parity_verdict)
+    for rel in ("docs/studio-checks.md", "docs/symbols.json", "docs/frontend.md"):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("ok\n", encoding="utf-8")
+
+
+class LiftStatusV2Tests(unittest.TestCase):
+    def _clone(self, doc: dict) -> dict:
+        return json.loads(json.dumps(doc))
+
+    def _validate(self, root: Path, name: str, doc: dict, *, strict: bool = False) -> subprocess.CompletedProcess[str]:
+        path = _write_json(root / f"{name}.json", doc)
+        args = ["validate", str(path)]
+        if strict:
+            args.append("--strict")
+        return _run_script("lift_status.py", *args)
+
+    def test_init_defaults_to_v2_and_schema_flag(self) -> None:
+        res = _run_script("lift_status.py", "init", "--slug", "beta_quest", "--name", "Beta Quest")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["schema"], "sozo-lift-status/2")
+        self.assertEqual(data["target_level"], "L6")
+        self.assertEqual(set(data["subsystems"].keys()), set(lift_status.SUBSYSTEM_KEYS_V2))
+        self.assertEqual(len(data["subsystems"]), 20)
+        self.assertEqual(data["subsystems"]["native_frontend"]["owner"], "hybrid")
+        self.assertEqual(data["subsystems"]["audio_playback"]["owner"], "hybrid")
+        self.assertNotIn("multi_revision_verified", data["rom_profile"])
+        self.assertEqual(data["vm_ownership"]["secondary_vms"], [])
+        self.assertIsNone(data["naming"]["cdl_unannotated_runs"])
+        self.assertEqual(data["evidence"]["open_opcode_divergences"], [])
+
+        # Multiple revisions populate multi_revision_verified=False and allow --target L7.
+        r_multi = _run_script(
+            "lift_status.py",
+            "init",
+            "--slug",
+            "beta_quest",
+            "--name",
+            "Beta Quest",
+            "--revision",
+            "us-1.0",
+            "--revision",
+            "jp-1.0",
+            "--target",
+            "L7",
+        )
+        self.assertEqual(r_multi.returncode, 0, r_multi.stderr)
+        d_multi = json.loads(r_multi.stdout)
+        self.assertEqual(d_multi["target_level"], "L7")
+        self.assertIs(d_multi["rom_profile"]["multi_revision_verified"], False)
+
+        # Schema v1 rejects --target L7.
+        r_bad = _run_script(
+            "lift_status.py",
+            "init",
+            "--slug",
+            "beta_quest",
+            "--name",
+            "Beta Quest",
+            "--schema",
+            "1",
+            "--target",
+            "L7",
+        )
+        self.assertEqual(r_bad.returncode, 2)
+
+        for bad_schema in (0, 3, True):
+            with self.assertRaises(ValueError):
+                lift_status.make_initial_manifest("beta_quest", "Beta Quest", schema=bad_schema)  # type: ignore[arg-type]
+
+    def test_v1_rejects_v2_fields_and_v2_schema_rejections(self) -> None:
+        v1 = lift_status.make_initial_manifest("v1_game", "V1 Game", schema=1)
+        v2 = _make_full_l7_manifest()
+        cases: list[tuple[str, dict]] = []
+
+        # v1 rejects v2-only fields and L7.
+        for label, mut in (
+            ("v1_l7_claimed", lambda d: d.__setitem__("claimed_level", "L7")),
+            ("v1_l7_target", lambda d: d.__setitem__("target_level", "L7")),
+            ("v1_studio", lambda d: d.__setitem__("studio", v2["studio"])),
+            ("v1_naming", lambda d: d.__setitem__("naming", v2["naming"])),
+            ("v1_multi_rev", lambda d: d["rom_profile"].__setitem__("multi_revision_verified", True)),
+            ("v1_secondary_vms", lambda d: d["vm_ownership"].__setitem__("secondary_vms", [])),
+            ("v1_studio_checks", lambda d: d["evidence"].__setitem__("studio_checks", [])),
+        ):
+            doc = self._clone(v1)
+            mut(doc)
+            cases.append((label, doc))
+
+        # v2 structural rejections.
+        for label, mut in (
+            ("v2_missing_studio", lambda d: d.pop("studio")),
+            ("v2_missing_naming", lambda d: d.pop("naming")),
+            ("v2_missing_vm_ownership", lambda d: d.pop("vm_ownership")),
+            ("v2_missing_secondary_vms", lambda d: d["vm_ownership"].pop("secondary_vms")),
+            ("v2_missing_cdl_key", lambda d: d["naming"].pop("cdl_unannotated_runs")),
+            ("v2_missing_frontend_sub", lambda d: d["subsystems"].pop("native_frontend")),
+            ("v2_extra_studio_key", lambda d: d["studio"].__setitem__("extra", 1)),
+            ("v2_bad_viewable", lambda d: d["studio"].__setitem__("viewable", ["bogus"])),
+            ("v2_dup_viewable", lambda d: d["studio"].__setitem__("viewable", ["maps", "maps"])),
+            ("v2_bad_editable", lambda d: d["studio"].__setitem__("editable", ["bogus"])),
+            ("v2_bad_interactive", lambda d: d["studio"].__setitem__("interactive", ["bogus"])),
+            ("v2_bad_zero_dead", lambda d: d["studio"].__setitem__("zero_dead_routes", "yes")),
+            ("v2_bad_lore_attr", lambda d: d["studio"].__setitem__("lore_attributions_exposed", 1)),
+            ("v2_bad_multi_rev", lambda d: d["rom_profile"].__setitem__("multi_revision_verified", "yes")),
+            ("v2_named_gt_total", lambda d: d["naming"].__setitem__("scripts", {"named": 5, "total": 4})),
+            ("v2_named_bool", lambda d: d["naming"].__setitem__("scripts", {"named": True, "total": 4})),
+            ("v2_total_neg", lambda d: d["naming"].__setitem__("maps", {"named": 0, "total": -1})),
+            ("v2_cdl_bool", lambda d: d["naming"].__setitem__("cdl_unannotated_runs", True)),
+            ("v2_cdl_neg", lambda d: d["naming"].__setitem__("cdl_unannotated_runs", -1)),
+            ("v2_grouped_nonbool", lambda d: d["naming"].__setitem__("grouped_by_area", 1)),
+            ("v2_svm_missing_key", lambda d: d["vm_ownership"]["secondary_vms"][0].pop("dispatcher")),
+            ("v2_svm_bool_opcodes", lambda d: d["vm_ownership"]["secondary_vms"][0].__setitem__("opcode_count", True)),
+            ("v2_svm_bad_status", lambda d: d["vm_ownership"]["secondary_vms"][0].__setitem__("status", "done")),
+            ("v2_svm_nonbool_lifted", lambda d: d["vm_ownership"]["secondary_vms"][0].__setitem__("lifted", 1)),
+            ("v2_svm_nonbool_exec", lambda d: d["vm_ownership"]["secondary_vms"][0].__setitem__("executed_in_runtime", "yes")),
+            ("v2_svm_dup_id", lambda d: d["vm_ownership"]["secondary_vms"].append(dict(d["vm_ownership"]["secondary_vms"][0]))),
+            ("v2_ev_traversal", lambda d: d["evidence"].__setitem__("studio_checks", ["../bad.md"])),
+            ("v2_ev_abs_catalog", lambda d: d["evidence"].__setitem__("symbol_catalog", ["/etc/hosts"])),
+            ("v2_ev_empty_div", lambda d: d["evidence"].__setitem__("open_opcode_divergences", [""])),
+        ):
+            doc = self._clone(v2)
+            mut(doc)
+            cases.append((label, doc))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label, doc in cases:
+                with self.subTest(label=label):
+                    res = self._validate(root, label, doc)
+                    self.assertEqual(res.returncode, 1, f"Expected failure for {label}")
+
+    def test_v2_gates_and_strict_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = _make_full_l7_manifest()
+
+            # Non-strict passes; strict fails before evidence files exist.
+            self.assertEqual(self._validate(root, "l7", base).returncode, 0)
+            self.assertEqual(self._validate(root, "l7", base, strict=True).returncode, 1)
+
+            _materialize_evidence_v2(root)
+            r_ok = self._validate(root, "l7", base, strict=True)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertIn("effective=L7", r_ok.stdout)
+
+            # Strict fails when any new v2 evidence path is missing on disk.
+            for field in ("studio_checks", "symbol_catalog", "frontend_verification"):
+                doc = self._clone(base)
+                doc["evidence"][field] = ["docs/does-not-exist.md"]
+                res = self._validate(root, f"miss_{field}", doc, strict=True)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn(f"evidence.{field}[0]", res.stderr)
+
+            # Gate regressions: each mutation drops effective_level to the exact expected tier.
+            regressions: list[tuple[str, str, object]] = [
+                ("l1_tables_view", "L0", lambda d: d["studio"]["viewable"].remove("tables")),
+                ("l2a_maps_view", "L1", lambda d: d["studio"]["viewable"].remove("maps")),
+                ("l2a_sprites_view", "L1", lambda d: d["studio"]["viewable"].remove("sprites")),
+                ("l2a_audio_view", "L1", lambda d: d["studio"]["viewable"].remove("audio")),
+                ("l2a_palettes_view", "L1", lambda d: d["studio"]["viewable"].remove("palettes")),
+                ("l2a_dead_routes", "L1", lambda d: d["studio"].__setitem__("zero_dead_routes", False)),
+                ("l2a_no_studio_checks", "L1", lambda d: d["evidence"].__setitem__("studio_checks", [])),
+                ("l2b_tables_decoded", "L2a", lambda d: d["subsystems"]["tables"].__setitem__("status", "decoded")),
+                ("l2b_text_decoded", "L2a", lambda d: d["subsystems"]["text"].__setitem__("status", "decoded")),
+                ("l2b_maps_edit", "L2a", lambda d: d["studio"]["editable"].remove("maps")),
+                ("l2b_palettes_edit", "L2a", lambda d: d["studio"]["editable"].remove("palettes")),
+                ("l3a_scripts_edit", "L2b", lambda d: d["studio"]["editable"].remove("scripts")),
+                ("l3b_svm_not_lifted", "L3a", lambda d: d["vm_ownership"]["secondary_vms"][0].__setitem__("lifted", False)),
+                ("l3b_svm_opaque", "L3a", lambda d: d["vm_ownership"]["secondary_vms"][0].__setitem__("status", "opaque")),
+                ("l3b_no_symbol_catalog", "L3a", lambda d: d["evidence"].__setitem__("symbol_catalog", [])),
+                ("l3b_scripts_under_half", "L3a", lambda d: d["naming"].__setitem__("scripts", {"named": 49, "total": 100})),
+                ("l3b_flags_under_half", "L3a", lambda d: d["naming"].__setitem__("flags", {"named": 1, "total": 3})),
+                ("l4_multi_rev_false", "L3b", lambda d: d["rom_profile"].__setitem__("multi_revision_verified", False)),
+                ("l4_multi_rev_omitted", "L3b", lambda d: d["rom_profile"].pop("multi_revision_verified")),
+                ("l5_svm_decoded_only", "L4", lambda d: d["vm_ownership"]["secondary_vms"][0].__setitem__("status", "decoded")),
+                ("l5_open_divergence", "L4", lambda d: d["evidence"].__setitem__("open_opcode_divergences", ["OP_12: carry mismatch"])),
+                ("l6_svm_not_exec", "L5", lambda d: d["vm_ownership"]["secondary_vms"][0].__setitem__("executed_in_runtime", False)),
+                ("l6_scripts_99", "L5", lambda d: d["naming"].__setitem__("scripts", {"named": 99, "total": 100})),
+                ("l6_maps_99", "L5", lambda d: d["naming"].__setitem__("maps", {"named": 19, "total": 20})),
+                ("l6_audio_99", "L5", lambda d: d["naming"].__setitem__("audio", {"named": 14, "total": 15})),
+                ("l6_flags_99", "L5", lambda d: d["naming"].__setitem__("flags", {"named": 39, "total": 40})),
+                ("l6_objects_99", "L5", lambda d: d["naming"].__setitem__("objects", {"named": 29, "total": 30})),
+                ("l6_not_grouped", "L5", lambda d: d["naming"].__setitem__("grouped_by_area", False)),
+                ("l6_no_play_at_sel", "L5", lambda d: d["studio"]["interactive"].remove("play_at_selection")),
+                ("l6_no_cross_refs", "L5", lambda d: d["studio"]["interactive"].remove("cross_refs")),
+                ("l6_no_research_seeds", "L5", lambda d: d["studio"]["interactive"].remove("research_seeds")),
+                ("l6_no_port_view", "L5", lambda d: d["studio"]["interactive"].remove("port_view")),
+                ("l6_lore_unexposed", "L5", lambda d: d["subsystems"]["lore"].__setitem__("status", "decoded")),
+                ("l7_frontend_reloc", "L6", lambda d: d["subsystems"]["native_frontend"].__setitem__("status", "relocatable")),
+                ("l7_frontend_na", "L6", lambda d: d["subsystems"].__setitem__("native_frontend", {"status": "n/a", "owner": "n/a"})),
+                ("l7_audio_na", "L6", lambda d: d["subsystems"].__setitem__("audio_playback", {"status": "n/a", "owner": "n/a"})),
+                ("l7_no_frontend_ev", "L6", lambda d: d["evidence"].__setitem__("frontend_verification", [])),
+            ]
+            for label, expected_eff, mut in regressions:
+                with self.subTest(label=label):
+                    doc = self._clone(base)
+                    mut(doc)  # type: ignore[operator]
+                    res = self._validate(root, label, doc)
+                    self.assertEqual(res.returncode, 1, f"Expected failure for {label}")
+                    self.assertIn(f"effective level '{expected_eff}'", res.stderr, label)
+
+            # Passing boundary cases:
+            # 1. Exact 50% naming on scripts/flags satisfies L3b (capped at L5 by L6 100% gate).
+            half = self._clone(base)
+            half["claimed_level"] = "L5"
+            half["naming"]["scripts"] = {"named": 50, "total": 100}
+            half["naming"]["flags"] = {"named": 1, "total": 2}
+            self.assertEqual(self._validate(root, "half", half).returncode, 0)
+
+            # 2. Single revision does not require multi_revision_verified.
+            single = self._clone(base)
+            single["rom_profile"] = {"mapper": "HiROM", "revisions": ["only-1.0"], "rom_size_bytes": 0x200000}
+            self.assertEqual(self._validate(root, "single_rev", single).returncode, 0)
+
+            # 3. Large cdl_unannotated_runs never blocks L5/L6/L7.
+            big_cdl = self._clone(base)
+            big_cdl["naming"]["cdl_unannotated_runs"] = 99999
+            self.assertEqual(self._validate(root, "big_cdl", big_cdl).returncode, 0)
+
+            # 4. Active lore passes when lore_attributions_exposed=True.
+            lore_ok = self._clone(base)
+            lore_ok["subsystems"]["lore"]["status"] = "decoded"
+            lore_ok["studio"]["lore_attributions_exposed"] = True
+            self.assertEqual(self._validate(root, "lore_ok", lore_ok).returncode, 0)
+
+            # 5. Inactive (n/a) secondary VM does not block L3b/L5/L6.
+            na_vm = self._clone(base)
+            na_vm["vm_ownership"]["secondary_vms"] = [
+                {
+                    "id": "unused_vm",
+                    "name": "Unused VM",
+                    "dispatcher": "$00:0000",
+                    "opcode_count": 0,
+                    "lifted": False,
+                    "executed_in_runtime": False,
+                    "status": "n/a",
+                }
+            ]
+            self.assertEqual(self._validate(root, "na_vm", na_vm).returncode, 0)
+
+            # 6. Zero scripts/maps/flags needs neither symbol_catalog nor grouped_by_area.
+            zero_names = self._clone(base)
+            for cat in lift_status.NAMING_CATEGORIES:
+                zero_names["naming"][cat] = {"named": 0, "total": 0}
+            zero_names["naming"]["grouped_by_area"] = False
+            zero_names["evidence"]["symbol_catalog"] = []
+            self.assertEqual(self._validate(root, "zero_names", zero_names).returncode, 0)
+
+    def test_v2_summary_and_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v1_path = _write_json(root / "v1.json", _make_full_l6_manifest("legacy_rpg"))
+            v2_doc = _make_full_l7_manifest("modern_rpg")
+            v2_path = _write_json(root / "v2.json", v2_doc)
+
+            v2_l6_doc = self._clone(v2_doc)
+            v2_l6_doc["slug"] = "modern_l6"
+            v2_l6_doc["claimed_level"] = "L6"
+            v2_l6_doc["subsystems"]["native_frontend"]["status"] = "opaque"
+            v2_l6_path = _write_json(root / "v2_l6.json", v2_l6_doc)
+
+            rj = _run_script(
+                "lift_status.py",
+                "summary",
+                str(v1_path),
+                str(v2_l6_path),
+                str(v2_path),
+                "--target",
+                "L7",
+                "--format",
+                "json",
+            )
+            self.assertEqual(rj.returncode, 0, rj.stderr)
+            records = json.loads(rj.stdout)["manifests"]
+            self.assertEqual(records[0]["schema"], "sozo-lift-status/1")
+            self.assertNotIn("playable_frontend", records[0]["readiness"])
+            self.assertTrue(any(g["level"] == "L7" for g in records[0]["unmet_gates"]))
+            self.assertEqual(records[1]["effective_level"], "L6")
+            self.assertIs(records[1]["readiness"]["playable_frontend"], False)
+            self.assertEqual(records[2]["effective_level"], "L7")
+            self.assertIs(records[2]["readiness"]["playable_frontend"], True)
+
+            rmd = _run_script(
+                "lift_status.py", "summary", str(v1_path), str(v2_path), "--target", "L7", "--format", "markdown"
+            )
+            self.assertEqual(rmd.returncode, 0, rmd.stderr)
+            self.assertIn("Playable Frontend", rmd.stdout)
+
+            # Render v2 block includes schema, L0-L7, 20 subsystems, Studio/Naming/VM summaries, and readiness.
+            readme = root / "README.md"
+            readme.write_text(
+                "# Modern\n\n<!-- sozo:lift-status:start -->\n<!-- sozo:lift-status:end -->\n",
+                encoding="utf-8",
+            )
+            ru = _run_script("lift_status.py", "render", str(v2_path), "--update-readme", str(readme))
+            self.assertEqual(ru.returncode, 0, ru.stderr)
+            rendered = readme.read_text(encoding="utf-8")
+            for needle in (
+                "sozo-lift-status/2",
+                "`L0`–`L7`",
+                "Subsystems (20)",
+                "Studio parity:",
+                "Naming coverage:",
+                "Secondary VMs:",
+                "Open opcode divergences:** 0",
+                "playable_frontend: yes",
+                "`native_frontend`",
+                "`audio_playback`",
+            ):
+                self.assertIn(needle, rendered)
+            rc = _run_script("lift_status.py", "render", str(v2_path), "--check-readme", str(readme))
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+
+            # Render v1 block stays unchanged (no v2 headings, 18 subsystems, 4 readiness keys).
+            rv1 = _run_script("lift_status.py", "render", str(v1_path))
+            self.assertEqual(rv1.returncode, 0, rv1.stderr)
+            self.assertIn("Subsystems (18)", rv1.stdout)
+            self.assertNotIn("sozo-lift-status/2", rv1.stdout)
+            self.assertNotIn("playable_frontend", rv1.stdout)
 
 
 if __name__ == "__main__":

@@ -35,22 +35,22 @@ fi
 # 2. Local absolute home paths (Unix/macOS/Windows).
 # Patterns use generic character classes so no personal or corporate names appear here.
 BS='\\'
-HOME_PATH_RE="(/usr/local/[a-z0-9_-]+/home/|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:${BS}Users${BS})"
-BAD_PATHS="$(git grep -nIE "${HOME_PATH_RE}" -- . || true)"
+HOME_PATH_RE="(/usr/local/[a-z0-9_-]+/home/|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:${BS}Users${BS}|~/[a-z0-9_-]+/[A-Za-z0-9._-]+)"
+BAD_PATHS="$(git grep -nIiE "${HOME_PATH_RE}" -- . || true)"
 if [[ -n "${BAD_PATHS}" ]]; then
   report_fail "Local absolute home path found in tracked files" "${BAD_PATHS}"
 fi
 
 # 3. Corporate-style internal hostnames, proxy domains, or depot paths.
 CORP_RE='(\.corp\.[a-z]{2,}|proxy\.[a-z0-9-]*prod\.com|/[a-z0-9_-]+/src/files/head/depot/)'
-BAD_CORP="$(git grep -nIE "${CORP_RE}" -- . || true)"
+BAD_CORP="$(git grep -nIiE "${CORP_RE}" -- . || true)"
 if [[ -n "${BAD_CORP}" ]]; then
   report_fail "Internal/corporate hostname or depot path found in tracked files" "${BAD_CORP}"
 fi
 
 # 4. Non-anonymous email addresses (allow GitHub noreply and RFC 2606 example/invalid domains).
 EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
-BAD_EMAILS="$(git grep -nIE "${EMAIL_RE}" -- . \
+BAD_EMAILS="$(git grep -nIiE "${EMAIL_RE}" -- . \
   | grep -vE '@(users\.noreply\.github\.com|example\.(com|org|net)|local\.invalid)\b' || true)"
 if [[ -n "${BAD_EMAILS}" ]]; then
   report_fail "Non-anonymous email address found in tracked files" "${BAD_EMAILS}"
@@ -58,7 +58,7 @@ fi
 
 # 5. Public terminology check (bracket class avoids matching this script line).
 TERM_RE='revers[e][- ]enginee[r]'
-BAD_TERMS="$(git grep -nIE "${TERM_RE}" -- . || true)"
+BAD_TERMS="$(git grep -nIiE "${TERM_RE}" -- . || true)"
 if [[ -n "${BAD_TERMS}" ]]; then
   report_fail "Disallowed non-public terminology (use research/analysis/tracing/mapping)" "${BAD_TERMS}"
 fi
@@ -73,7 +73,7 @@ if [[ -n "${SOZO_HYGIENE_EXTRA_PATTERNS_FILE:-}" ]]; then
   trap 'rm -f "${FILTERED_TMP}"' EXIT
   grep -vE '^[[:space:]]*(#|$)' "${SOZO_HYGIENE_EXTRA_PATTERNS_FILE}" > "${FILTERED_TMP}" || true
   if [[ -s "${FILTERED_TMP}" ]]; then
-    BAD_EXTRA="$(git grep -nIE -f "${FILTERED_TMP}" -- . || true)"
+    BAD_EXTRA="$(git grep -nIiE -f "${FILTERED_TMP}" -- . || true)"
     if [[ -n "${BAD_EXTRA}" ]]; then
       report_fail "Extra hygiene blocklist match" "${BAD_EXTRA}"
     fi

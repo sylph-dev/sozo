@@ -7,7 +7,7 @@ Kataribe uses only Python 3 standard library (`sqlite3` + FTS5, `json`, `re`, `u
 ## Architecture
 
 - **Clean-room BYOR (Bring Your Own ROM):** Core `kataribe` ships **zero** copyrighted ROM dumps, extracted scripts, dialogue corpora, or game-specific lore packs.
-- **`KataribeGamePlugin` SPI (`kataribe.plugins`):** External game plugins live in `--plugin-dir <dir>/<slug>/plugin.py` (or local `games/<slug>/plugin.py`) and register their own schemas, namespace prefixes, ROM matchers, text extractors, and script attributers.
+- **`KataribeGamePlugin` SPI (`kataribe.plugins`):** External game plugins live in `--plugin-dir <dir>/<slug>/plugin.py` (or local `games/<slug>/plugin.py`) and register their own schemas, namespace prefixes, ROM matchers, text extractors, script attributers, and optional flag WRAM base addresses (`event_flag_wram_base` / `room_flag_wram_base`, defaulting to `$7E:0A00` and `$7E:0A80`).
 - **Canonical SQLite (+ FTS5) Schema (`schemas/canon_db_v0.sql`):** Deterministic, reproducible relational schema modeling story beat DAGs (`v_beat_reach`), dual-layer facts (`canon_jp` vs. `surface_us`), entity aliases, character voice styles, epistemic knowledge ledgers, lifted text lines, script/flag attribution, and lore invariants.
 - **5-Stage Hybrid Lore Checker (`kataribe.lore_check`):** Deterministic alias, terminology, timeline-order, optional-flag precondition, epistemic secrecy, and markup checks plus Stage-3 grounded LLM judge evidence packets and strict citation validation.
 - **MCP Stdio Server (`kataribe mcp`):** Exposes `kataribe_lore_query`, `kataribe_lore_timeline`, and `kataribe_lore_check` (and dotted aliases `lore.query`, `lore.timeline`, `lore.check`) over newline-delimited JSON-RPC 2.0.

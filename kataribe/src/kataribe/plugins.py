@@ -8,9 +8,35 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+DEFAULT_EVENT_FLAG_WRAM_BASE = 0x7E0A00
+DEFAULT_ROOM_FLAG_WRAM_BASE = 0x7E0A80
+
+
+def format_wram_addr(base: int, byte_offset: int = 0) -> str:
+    """Format a 24-bit SNES WRAM address string (e.g. ``$7e:0a00``).
+
+    ``base`` may be either a full 24-bit address (e.g. ``0x7E0A00``,
+    ``0x7F0000``) or a 16-bit offset within bank ``$7E`` (e.g. ``0x0A00``).
+    """
+    if isinstance(base, bool) or not isinstance(base, int) or not (0 <= base <= 0xFFFFFF):
+        raise ValueError(f"Invalid WRAM base address: {base!r}")
+    if isinstance(byte_offset, bool) or not isinstance(byte_offset, int) or byte_offset < 0:
+        raise ValueError(f"Invalid WRAM byte offset: {byte_offset!r}")
+    full = (0x7E0000 + base if base <= 0xFFFF else base) + byte_offset
+    if full > 0xFFFFFF:
+        raise ValueError(f"WRAM address out of 24-bit range: 0x{full:x}")
+    return f"${(full >> 16) & 0xFF:02x}:{full & 0xFFFF:04x}"
+
+
 @dataclass(frozen=True)
 class KataribeGamePlugin:
-    """Per-game lore, schema, text-extraction, and attribution plugin."""
+    """Per-game lore, schema, text-extraction, and attribution plugin.
+
+    ``event_flag_wram_base`` and ``room_flag_wram_base`` configure the base SNES
+    address used to format ``flag.wram_addr`` in ``canon.sqlite`` (defaulting to
+    ``$7E:0A00`` and ``$7E:0A80``). Either a 24-bit address (e.g. ``0x7F0000``)
+    or a 16-bit offset in bank ``$7E`` (e.g. ``0x0A00``) is accepted.
+    """
 
     game_id: str
     display_name: str
@@ -21,6 +47,8 @@ class KataribeGamePlugin:
     attributer: Callable[..., Any] | None = None
     text_extractor: Callable[..., list[dict[str, Any]]] | None = None
     rom_matcher: Callable[[bytes], bool] | None = None
+    event_flag_wram_base: int = DEFAULT_EVENT_FLAG_WRAM_BASE
+    room_flag_wram_base: int = DEFAULT_ROOM_FLAG_WRAM_BASE
 
     def matches_namespace(self, namespace: str | None) -> bool:
         if not namespace:

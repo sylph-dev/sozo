@@ -932,6 +932,68 @@ class DbBuilderSyntheticTests(unittest.TestCase):
             leftovers = [p.name for p in root.iterdir() if p.name.startswith(".canon.sqlite.")]
             self.assertEqual(leftovers, [])
 
+    def test_plugin_custom_flag_wram_bases(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kataribe-test-") as td:
+            root = Path(td)
+            lifted, schemas, kb = _create_synthetic_fixture(root)
+            plugin_dir = root / "plugins"
+            slug_dir = plugin_dir / "custom_rpg"
+            slug_dir.mkdir(parents=True)
+            (slug_dir / "plugin.py").write_text(
+                "\n".join(
+                    [
+                        "from pathlib import Path",
+                        "from kataribe.plugins import KataribeGamePlugin",
+                        "",
+                        "def create_plugin(kataribe_root: Path) -> KataribeGamePlugin:",
+                        "    return KataribeGamePlugin(",
+                        "        game_id='custom_rpg',",
+                        "        display_name='Custom RPG',",
+                        "        namespace_prefixes=('custom-',),",
+                        "        default_namespace='custom-1.0',",
+                        "        schemas_dir=kataribe_root / 'schemas',",
+                        "        event_flag_wram_base=0x7F1200,",
+                        "        room_flag_wram_base=0x3400,",
+                        "    )",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out = root / "custom.sqlite"
+            build_canon_db(
+                lifted,
+                out,
+                schemas_dir=schemas,
+                kb_dir=kb,
+                include_attribution=False,
+                game_id="custom_rpg",
+                plugin_dir=plugin_dir,
+            )
+            con = sqlite3.connect(str(out))
+            con.row_factory = sqlite3.Row
+            try:
+                addrs = {
+                    r["flag_id"]: r["wram_addr"]
+                    for r in con.execute(
+                        "SELECT flag_id, wram_addr FROM flag "
+                        "WHERE flag_id IN ('flag.ev.00.b0', 'flag.ev.00.b1', 'flag.ev.05.b1', 'flag.ev.60.b0', 'flag.rm.00.b3', 'flag.rm.02.b0')"
+                    )
+                }
+                self.assertEqual(
+                    addrs,
+                    {
+                        "flag.ev.00.b0": "$7f:1200",
+                        "flag.ev.00.b1": "$7f:1200",
+                        "flag.ev.05.b1": "$7f:1205",
+                        "flag.ev.60.b0": "$7f:1260",
+                        "flag.rm.00.b3": "$7e:3400",
+                        "flag.rm.02.b0": "$7e:3402",
+                    },
+                )
+            finally:
+                con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

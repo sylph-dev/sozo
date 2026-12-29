@@ -15,7 +15,12 @@ from typing import Any
 from . import CANON_DB_SCHEMA_VERSION, DEFAULT_NAMESPACE, __version__
 from .normalize import has_inline_table, normalize_line
 from .paths import resolve_paths
-from .plugins import KataribePluginRegistry
+from .plugins import (
+    DEFAULT_EVENT_FLAG_WRAM_BASE,
+    DEFAULT_ROOM_FLAG_WRAM_BASE,
+    KataribePluginRegistry,
+    format_wram_addr,
+)
 
 DB_FORMAT = "kataribe-db/0"
 DDL_FILENAME = "canon_db_v0.sql"
@@ -152,25 +157,31 @@ def _parse_flag_bit_index(flag_id: str) -> tuple[str, int] | None:
     return space, int(hex_byte, 16) * 8 + int(bit_str)
 
 
-def _format_event_flag(bit_index: int) -> tuple[str, int, int, str]:
+def _format_event_flag(
+    bit_index: int,
+    wram_base: int = DEFAULT_EVENT_FLAG_WRAM_BASE,
+) -> tuple[str, int, int, str]:
     byte_offset = bit_index >> 3
     bit = bit_index & 7
     return (
         f"flag.ev.{byte_offset:02x}.b{bit}",
         byte_offset,
         bit,
-        f"$7e:{EVENT_WRAM_BASE + byte_offset:04x}",
+        format_wram_addr(wram_base, byte_offset),
     )
 
 
-def _format_room_flag(bit_index: int) -> tuple[str, int, int, str]:
+def _format_room_flag(
+    bit_index: int,
+    wram_base: int = DEFAULT_ROOM_FLAG_WRAM_BASE,
+) -> tuple[str, int, int, str]:
     byte_offset = bit_index >> 3
     bit = bit_index & 7
     return (
         f"flag.rm.{byte_offset:02x}.b{bit}",
         byte_offset,
         bit,
-        f"$7e:{ROOM_WRAM_BASE + byte_offset:04x}",
+        format_wram_addr(wram_base, byte_offset),
     )
 
 
@@ -322,6 +333,9 @@ def _load_flags(
     con: sqlite3.Connection,
     ef_data: dict[str, Any] | None,
     used_room_flags: set[int],
+    *,
+    event_flag_wram_base: int = DEFAULT_EVENT_FLAG_WRAM_BASE,
+    room_flag_wram_base: int = DEFAULT_ROOM_FLAG_WRAM_BASE,
 ) -> set[str]:
     if not ef_data:
         return set()
@@ -333,7 +347,9 @@ def _load_flags(
         ef_data.get("event_flags", []), key=lambda item: int(item["bit_index"])
     ):
         bit_index = int(rec["bit_index"])
-        flag_id, byte_offset, bit, wram_addr = _format_event_flag(bit_index)
+        flag_id, byte_offset, bit, wram_addr = _format_event_flag(
+            bit_index, event_flag_wram_base
+        )
         if "flag_id" in rec:
             flag_id = str(rec["flag_id"])
         writers = _sorted_unique_strs(
@@ -368,7 +384,9 @@ def _load_flags(
     def _add_compact_event(bit_index: int, status: str, notes: str) -> None:
         if bit_index in event_bits_seen:
             return
-        flag_id, byte_offset, bit, wram_addr = _format_event_flag(bit_index)
+        flag_id, byte_offset, bit, wram_addr = _format_event_flag(
+            bit_index, event_flag_wram_base
+        )
         flag_rows[flag_id] = (
             flag_id,
             "event",
@@ -427,7 +445,9 @@ def _load_flags(
                 _add_compact_event(bi, "reserved", reason)
 
     for bi in range(ROOM_FLAG_COUNT):
-        flag_id, byte_offset, bit, wram_addr = _format_room_flag(bi)
+        flag_id, byte_offset, bit, wram_addr = _format_room_flag(
+            bi, room_flag_wram_base
+        )
         status = "used" if bi in used_room_flags else "unknown"
         flag_rows[flag_id] = (
             flag_id,
@@ -1596,7 +1616,13 @@ def build_canon_db(
                 banner_to_spawn_list, used_room_flags = {}, set()
             else:
                 banner_to_spawn_list, used_room_flags = _load_maps(con, resolved_lifted)
-            valid_flags = _load_flags(con, ef_data, used_room_flags)
+            valid_flags = _load_flags(
+                con,
+                ef_data,
+                used_room_flags,
+                event_flag_wram_base=plugin.event_flag_wram_base,
+                room_flag_wram_base=plugin.room_flag_wram_base,
+            )
             beat_ord, crosswalk, valid_zones = _load_beats_and_zones(
                 con, beats_data, ef_data, valid_flags
             )
