@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -25,6 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import sozo.kintsugi.bps.BpsCodec;
 import sozo.kintsugi.bps.BpsException;
 import sozo.kintsugi.ips.IpsCodec;
@@ -44,6 +46,7 @@ import sozo.sozostudio.CoreStudioHost.PluginSnapshot;
 import sozo.sozostudio.plugin.SozoStudioPlugin;
 import sozo.sozostudio.plugin.SozoStudioPlugin.PaletteTarget;
 import sozo.sozostudio.plugin.SozoStudioPlugin.StudioTabSpec;
+import sozo.sozostudio.plugin.SozoStudioPlugin.WorkspaceViewSpec;
 import sozo.sozostudio.plugin.StudioSession;
 import sozo.sozostudio.plugin.StudioSession.PackOutcomeSummary;
 
@@ -108,6 +111,10 @@ public final class StudioApiHandlers {
   private static final Set<String> SAFE_SWAP_SOURCES =
       Set.of("current", "base", "packed");
   private static final int MAX_ROM_NAME_LENGTH = 128;
+  private static final Pattern WORKSPACE_VIEW_ID = Pattern.compile("^[a-z0-9-]+$");
+  private static final String PLUGIN_URL_PREFIX = "/plugin/";
+  private static final Set<String> BUILTIN_WORKSPACE_VIEWS =
+      Set.of("workbench", "search", "research", "play", "palettes", "compare", "classic");
   private static final Set<String> SAFE_SYLPH_SIM_ARGS =
       Set.of(
           "from_slot",
@@ -482,6 +489,36 @@ public final class StudioApiHandlers {
               .put("sync_extra", pt.syncExtra())
               .build());
     }
+    JsonArray.Builder workspaceViews = JsonArray.builder();
+    List<WorkspaceViewSpec> declaredViews = sp.workspaceViews();
+    if (declaredViews != null) {
+      Set<String> seenViewIds = new HashSet<>();
+      for (WorkspaceViewSpec view : declaredViews) {
+        if (view == null) {
+          continue;
+        }
+        String id = view.id();
+        String label = view.label() != null ? view.label().trim() : "";
+        String url = view.url();
+        if (id == null
+            || !WORKSPACE_VIEW_ID.matcher(id).matches()
+            || BUILTIN_WORKSPACE_VIEWS.contains(id)
+            || label.isEmpty()
+            || !isSafePluginWorkspaceUrl(url)
+            || !seenViewIds.add(id)) {
+          continue;
+        }
+        String title =
+            (view.title() == null || view.title().isBlank()) ? label : view.title().trim();
+        workspaceViews.add(
+            JsonObject.builder()
+                .put("id", id)
+                .put("label", label)
+                .put("title", title)
+                .put("url", url)
+                .build());
+      }
+    }
     return JsonObject.builder()
         .put("brand_accent", sp.brandAccent())
         .put("budget_notes", JsonArray.ofStrings(sp.budgetNotes()))
@@ -490,7 +527,30 @@ public final class StudioApiHandlers {
         .put("studio_title", sp.studioTitle())
         .put("subtitle", sp.subtitle())
         .put("tabs", tabs.build())
+        .put("workspace_views", workspaceViews.build())
         .build();
+  }
+
+  private static boolean isSafePluginWorkspaceUrl(String url) {
+    if (url == null
+        || !url.startsWith(PLUGIN_URL_PREFIX)
+        || url.length() <= PLUGIN_URL_PREFIX.length()
+        || url.contains("..")
+        || url.contains("//")
+        || url.indexOf('\\') >= 0) {
+      return false;
+    }
+    char first = url.charAt(PLUGIN_URL_PREFIX.length());
+    if (first == '?' || first == '#') {
+      return false;
+    }
+    for (int i = 0; i < url.length(); i++) {
+      char c = url.charAt(i);
+      if (Character.isWhitespace(c) || c <= 0x20 || (c >= 0x7f && c <= 0x9f)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // ------------------------------------------------------------------ palettes

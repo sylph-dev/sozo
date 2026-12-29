@@ -42,6 +42,16 @@ public interface SozoStudioPlugin {
   }
 
   /**
+   * Optional custom top-bar workspace views hosted inside the primary IDE shell ({@code /}) as
+   * lazily loaded same-origin iframes (inserted before the Classic view). Invalid entries
+   * (malformed or reserved IDs, blank labels, or URLs outside {@code /plugin/}) are ignored by the
+   * server and shell.
+   */
+  default List<WorkspaceViewSpec> workspaceViews() {
+    return List.of();
+  }
+
+  /**
    * Loads an optional game-specific Web UI resource (e.g., {@code "index.html"}, {@code "app.js"},
    * {@code "style.css"}, or {@code "plugin.js"}). Return {@link Optional#empty()} to use Sozo
    * Studio Core's built-in resource.
@@ -49,6 +59,19 @@ public interface SozoStudioPlugin {
   default Optional<byte[]> loadWebResource(String fileName) throws IOException {
     return Optional.empty();
   }
+
+  /**
+   * Descriptor for an optional plugin-supplied workspace view embedded in the primary IDE shell.
+   *
+   * @param id safe lowercase slug matching {@code [a-z0-9-]+} and distinct from built-in view IDs
+   *     ({@code workbench}, {@code search}, {@code research}, {@code play}, {@code palettes},
+   *     {@code compare}, {@code classic})
+   * @param label non-blank button text shown in the IDE top bar
+   * @param url safe same-origin path starting with {@code /plugin/} (no {@code ..}, {@code //},
+   *     backslashes, or whitespace), served via {@link #loadWebResource(String)}
+   * @param title tooltip and iframe accessible title (defaults to {@code label} when null or blank)
+   */
+  record WorkspaceViewSpec(String id, String label, String url, String title) {}
 
   /** Descriptor for a Studio navigation tab. */
   record StudioTabSpec(String id, String label, String shortcutKey, String description) {}

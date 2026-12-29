@@ -18,6 +18,18 @@ import { mountAssist } from "./assist.js";
 
 const $ = (id) => document.getElementById(id);
 
+const BUILTIN_WORKSPACE_VIEWS = new Set([
+  "workbench",
+  "search",
+  "research",
+  "play",
+  "palettes",
+  "compare",
+  "classic",
+]);
+const WORKSPACE_VIEW_ID_RE = /^[a-z0-9-]+$/;
+const PLUGIN_URL_PREFIX = "/plugin/";
+
 const state = {
   status: null,
   resources: [],
@@ -48,9 +60,10 @@ const state = {
   history: [], // [{ id, line }]
   historyIdx: -1,
 
-  // Workspace view: workbench | play | palettes | compare | classic
+  // Workspace view: workbench | search | research | play | palettes | compare | classic | <plugin-id>
   wsView: "workbench",
   classicLoaded: false,
+  pluginViews: new Map(), // id -> { id, label, title, url, loaded, btn, section, iframe }
 
   // Quick Open
   qoMatches: [],
@@ -79,6 +92,18 @@ function isSafeRelativeUrl(url) {
     url.startsWith("/") &&
     !url.startsWith("//") &&
     !/[\u0000-\u0020\u007f-\u009f\s\\]/.test(url)
+  );
+}
+
+function isSafePluginWorkspaceUrl(url) {
+  return (
+    isSafeRelativeUrl(url) &&
+    url.startsWith(PLUGIN_URL_PREFIX) &&
+    url.length > PLUGIN_URL_PREFIX.length &&
+    url[PLUGIN_URL_PREFIX.length] !== "?" &&
+    url[PLUGIN_URL_PREFIX.length] !== "#" &&
+    !url.includes("..") &&
+    !url.includes("//")
   );
 }
 
@@ -301,6 +326,16 @@ function switchWorkspaceView(view, researchId = null) {
   } else if (view === "classic" && !state.classicLoaded) {
     state.classicLoaded = true;
     $("classic-iframe").src = "/classic/";
+  } else if (state.pluginViews.has(view)) {
+    const spec = state.pluginViews.get(view);
+    if (!spec.loaded) {
+      const iframe = spec.iframe || $(`ws-${view}-iframe`);
+      if (iframe) {
+        spec.iframe = iframe;
+        spec.loaded = true;
+        iframe.src = spec.url;
+      }
+    }
   }
 }
 
@@ -368,6 +403,163 @@ async function mountWorkspacePlay(current) {
 
 // ==================== RESOURCE INDEX & BACKLINKS ====================
 
+function registerPluginWorkspaceViews(views) {
+  if (!Array.isArray(views) || views.length === 0) return;
+  const nav = typeof document.querySelector === "function" ? document.querySelector(".ide-views") : null;
+  const main = typeof document.querySelector === "function" ? document.querySelector("main.ide-main") : null;
+  const classicBtn = $("btn-ws-classic");
+  const classicPanel = $("ws-classic");
+  const seen = new Set();
+  for (const raw of views) {
+    if (!raw || typeof raw !== "object") continue;
+    const id = typeof raw.id === "string" ? raw.id : "";
+    const label = typeof raw.label === "string" ? raw.label.trim() : "";
+    const url = typeof raw.url === "string" ? raw.url : "";
+    const title = typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : label;
+    if (
+      !WORKSPACE_VIEW_ID_RE.test(id) ||
+      BUILTIN_WORKSPACE_VIEWS.has(id) ||
+      !label ||
+      !isSafePluginWorkspaceUrl(url) ||
+      seen.has(id)
+    ) {
+      continue;
+    }
+    seen.add(id);
+
+    const existing = state.pluginViews.get(id);
+    if (existing) {
+      existing.label = label;
+      existing.title = title;
+      if (existing.btn) {
+        existing.btn.textContent = label;
+        existing.btn.title = title;
+      }
+      if (existing.iframe) {
+        existing.iframe.title = title;
+      }
+      if (existing.url !== url) {
+        existing.url = url;
+        existing.loaded = false;
+        if (state.wsView === id && existing.iframe) {
+          existing.loaded = true;
+          existing.iframe.src = url;
+        }
+      }
+      continue;
+    }
+
+    const active = state.wsView === id;
+    let btn = $(`btn-ws-${id}`);
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ide-view-btn";
+      btn.id = `btn-ws-${id}`;
+      (btn.dataset ||= {}).wsView = id;
+      btn.setAttribute("aria-pressed", String(active));
+      if (active) btn.classList.add("active");
+      btn.addEventListener("click", () => switchWorkspaceView(id));
+      if (nav) {
+        if (classicBtn && classicBtn.parentNode === nav) nav.insertBefore(btn, classicBtn);
+        else nav.appendChild(btn);
+      }
+    }
+    btn.textContent = label;
+    btn.title = title;
+
+    let section = $(`ws-${id}`);
+    let iframe = $(`ws-${id}-iframe`);
+    if (!section) {
+      section = document.createElement("section");
+      section.id = `ws-${id}`;
+      section.className = "ide-ws-panel";
+      if (active) section.classList.add("active");
+      if (!iframe) {
+        iframe = document.createElement("iframe");
+        iframe.id = `ws-${id}-iframe`;
+        iframe.className = "ide-full-iframe";
+      }
+      section.appendChild(iframe);
+      if (main) {
+        if (classicPanel && classicPanel.parentNode === main) main.insertBefore(section, classicPanel);
+        else main.appendChild(section);
+      }
+    }
+    let loaded = false;
+    if (iframe) {
+      iframe.title = title;
+      if (active) {
+        loaded = true;
+        iframe.src = url;
+      }
+    }
+    state.pluginViews.set(id, { id, label, title, url, loaded, btn, section, iframe });
+  }
+}
+
+function handlePluginMessage(event) {
+  const expectedOrigin = window.location?.origin;
+  if (!expectedOrigin || expectedOrigin === "null" || event?.origin !== expectedOrigin) return;
+  const source = event.source;
+  if (!source) return;
+  const classicWin = $("classic-iframe")?.contentWindow;
+  let trusted = classicWin != null && source === classicWin;
+  if (!trusted) {
+    for (const spec of state.pluginViews.values()) {
+      const win = spec.iframe?.contentWindow ?? $(`ws-${spec.id}-iframe`)?.contentWindow;
+      if (win != null && source === win) {
+        trusted = true;
+        break;
+      }
+    }
+  }
+  if (!trusted) return;
+  const data = event.data;
+  if (!data || typeof data !== "object") return;
+
+  if (data.type === "sozo:open") {
+    if (typeof data.id === "string" && state.byId.has(data.id)) {
+      const line = Number.isInteger(data.line) && data.line > 0 ? data.line : null;
+      switchWorkspaceView("workbench");
+      if (state.wsView === "workbench") openResource(data.id, line);
+    }
+  } else if (data.type === "sozo:notify") {
+    if (typeof data.message === "string") {
+      const msg = data.message.slice(0, 200);
+      if (msg) {
+        const kind =
+          data.kind === "error" || data.kind === "danger"
+            ? "danger"
+            : data.kind === "warn"
+              ? "warn"
+              : "ok";
+        notify(msg, kind);
+      }
+    }
+  } else if (data.type === "sozo:refresh") {
+    const activeId = state.activeId;
+    const activeMount = state.activeMount;
+    loadResourceIndex()
+      .then(() => {
+        if (
+          activeId &&
+          state.activeId === activeId &&
+          state.activeMount === activeMount &&
+          !isTabDirty(activeId) &&
+          !state.split?.dirty
+        ) {
+          if (state.wsView === "workbench" && state.byId.has(activeId)) {
+            openResource(activeId, activeMount?.line ?? null, { skipHistory: true });
+          } else if (state.wsView !== "workbench" && state.activeMount) {
+            resetResourceMount();
+          }
+        }
+      })
+      .catch((err) => notify(err.message, "danger"));
+  }
+}
+
 async function loadStatus() {
   const s = await apiGet("/api/status");
   state.status = s;
@@ -380,6 +572,7 @@ async function loadStatus() {
     document.documentElement.style.setProperty("--accent", sp.brand_accent);
     $("ide-brand-dot").style.background = sp.brand_accent;
   }
+  registerPluginWorkspaceViews(sp.workspace_views);
   const projName = (s.project_dir || "").split(/[\\/]/).filter(Boolean).pop() || s.project_dir || "—";
   $("sb-project").textContent = `Project: ${projName}`;
 }
@@ -1877,6 +2070,9 @@ function bindEvents() {
       closeQuickOpen();
     }
   });
+
+  // Same-origin postMessage bridge for embedded plugin workspace views and /classic/
+  window.addEventListener("message", handlePluginMessage);
 
   // Prevent accidental data loss on browser reload/close
   window.addEventListener("beforeunload", (ev) => {
