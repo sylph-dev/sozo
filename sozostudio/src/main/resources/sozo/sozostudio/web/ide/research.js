@@ -46,6 +46,26 @@ export function coverageItem(item) {
   return { address, label: `$${hex(address)} · ${description}` };
 }
 
+export function formatRegionMapping(imp) {
+  if (!imp || typeof imp !== "object") return "";
+  const src = imp.source_span || imp.source_resource || "—";
+  const kind = imp.kind || "asset";
+  const mode = imp.mode || "reference";
+  return `${imp.target_resource || ""} ← ${imp.source_region || ""} : ${src} [${kind}/${mode}]`;
+}
+
+export function formatRegionShaBadge(region) {
+  if (!region || typeof region !== "object") return { text: "Unknown", kind: "muted" };
+  if (!region.rom_loaded) {
+    return region.expected_sha256
+      ? { text: "Missing ROM", kind: "warn" }
+      : { text: "Unloaded", kind: "muted" };
+  }
+  if (region.sha256_match === true) return { text: "SHA-256 OK", kind: "ok" };
+  if (region.sha256_match === false) return { text: "SHA-256 MISMATCH", kind: "danger" };
+  return { text: "Unpinned", kind: "muted" };
+}
+
 export function researchIndex(resources, saved) {
   const index = new Map();
   for (const resource of resources) {
@@ -147,6 +167,31 @@ export async function mountResearch(container, ctx) {
   const resources = ctx.resources || [];
   const byId = new Map(resources.map(r => [r.id, r]));
   const markDirty = ctx.setDirty || ctx.markDirty || (() => {});
+  const primaryRegion = ctx.primaryRegion || "main";
+  let currentRegion = ctx.activeRegion || primaryRegion;
+  let knownRegions = Array.isArray(ctx.regions) ? ctx.regions.slice() : [];
+  const rUrl = path => (!currentRegion || currentRegion === primaryRegion)
+    ? path
+    : `${path}${path.includes("?") ? "&" : "?"}region=${encodeURIComponent(currentRegion)}`;
+  const regionCtx = {
+    ...ctx,
+    get: url => ctx.get(rUrl(url)),
+    post: (url, body) => ctx.post(rUrl(url), body),
+  };
+  const apiReq = async (method, url, body) => {
+    if (method === "PUT" && typeof ctx.put === "function") return ctx.put(url, body);
+    if (method === "DELETE" && typeof ctx.del === "function") return ctx.del(url);
+    const res = await fetch(url, {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = { error: text }; }
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  };
   let db, index = researchIndex(resources, []), selected, draft, labCleanup, dirty = false, dead = false, page = 0;
   let cursor = { space: "rom", address: 0 }, mode = "Hex", tool = "Symbol", request = 0;
   let session = 0;
@@ -233,7 +278,7 @@ export async function mountResearch(container, ctx) {
     coverage();
     say("Loading analysis…");
     try {
-      const data = await ctx.get(API);
+      const data = await ctx.get(rUrl(API));
       if (dead) return;
       if (!db) for (const b of root.querySelectorAll("button,input,select")) b.disabled = false;
       refreshIndex(data);
@@ -259,7 +304,7 @@ export async function mountResearch(container, ctx) {
       if (entry && !selected && index.has(entry.id)) throw new Error("ID already exists. Choose another or edit the existing symbol.");
       root.inert = true;
       say("Saving…");
-      const data = await ctx.post(API, { revision: db.revision, ...(deleting ? { delete: selected.id } : { entry }) });
+      const data = await ctx.post(rUrl(API), { revision: db.revision, ...(deleting ? { delete: selected.id } : { entry }) });
       if (dead) return;
       refreshIndex(data);
       choose(index.get(selected?.id ?? entry.id) || null, true);
@@ -272,8 +317,8 @@ export async function mountResearch(container, ctx) {
   }
 
   // Field edits update a private draft, never an index/seed object or the server.
-  const edit = el("div", "rs-edit"), lab = el("div", "rs-lab");
-  panel.append(edit, lab);
+  const edit = el("div", "rs-edit"), lab = el("div", "rs-lab"), regionsBox = el("div", "rs-regions");
+  panel.append(edit, lab, regionsBox);
   function field(host, label, object, key, kind = "text", readOnly = false) {
     const multi = kind === "textarea";
     const wrap = el("label", multi ? "rs-wide" : "", label);
@@ -391,18 +436,361 @@ export async function mountResearch(container, ctx) {
     }
     edit.append(refs.childElementCount ? refs : el("p", "rs-muted", "No incoming links."));
   }
-  const showTool = tabs(tools, ["Symbol", "References", "Evidence", "Lab"], openPanel);
+  const showTool = tabs(tools, ["Symbol", "References", "Evidence", "Lab", "Regions"], openPanel);
+  let regionsData = null;
+  let importsData = [];
+  const importStatusById = new Map();
+  let regionsToken = 0;
+
+  async function refreshRegionsPanel() {
+    const tok = ++regionsToken;
+    regionsBox.replaceChildren(el("p", "rs-muted", "Loading regions and cross-region imports…"));
+    try {
+      const [regRes, impRes] = await Promise.all([
+        ctx.get("/api/regions"),
+        ctx.get("/api/regions/imports"),
+      ]);
+      if (dead || tok !== regionsToken) return;
+      regionsData = regRes;
+      knownRegions = Array.isArray(regRes?.regions) ? regRes.regions : [];
+      importsData = Array.isArray(impRes?.imports) ? impRes.imports : [];
+      syncRegionSelect();
+      renderRegionsPanel();
+    } catch (err) {
+      if (!dead && tok === regionsToken) {
+        regionsBox.replaceChildren(el("p", "rs-error", `Unable to load regions: ${err.message}`));
+      }
+    }
+  }
+
+  function renderRegionsPanel() {
+    regionsBox.replaceChildren();
+    const listRegions = Array.isArray(regionsData?.regions) ? regionsData.regions : knownRegions;
+    const head = el("div", "rs-bar");
+    head.append(el("h3", "", "Regions & Localization"), button("Refresh", () => refreshRegionsPanel()));
+    regionsBox.append(head);
+    if (listRegions.length <= 1) {
+      regionsBox.append(
+        el(
+          "p",
+          "rs-muted",
+          "Single-ROM workspace. Launch with --region <id> and --region-rom <id>=<path> (or add local-only entries in .sozo/local-regions.json) to attach donor regions for cross-region imports and lockstep comparison."
+        )
+      );
+    }
+
+    const regTableWrap = el("div", "rs-table-wrap");
+    const regTable = el("table", "rs-data-table");
+    const regThead = el("thead");
+    const regHr = el("tr");
+    for (const col of ["ID", "Label", "Role", "ROM", "SHA-256", "Sylph", "Project", "Actions"]) {
+      regHr.append(el("th", "", col));
+    }
+    regThead.append(regHr);
+    regTable.append(regThead);
+    const regTbody = el("tbody");
+    for (const r of listRegions) {
+      const tr = el("tr");
+      const idCell = el("td", "rs-mono", r.primary ? `${r.id} (primary)` : r.id);
+      const labelCell = el("td", "", r.label || r.id);
+      const roleCell = el("td", "", r.role || "reference");
+      const romCell = el("td");
+      if (r.rom_loaded) {
+        const sizeText = Number.isFinite(r.size_bytes) ? ` · ${r.size_bytes.toLocaleString()} B` : "";
+        romCell.append(el("span", "rs-pill rs-pill-ok", `${r.rom_name || "Loaded"}${sizeText}`));
+        if (r.mapper) romCell.append(el("small", "", r.mapper));
+      } else {
+        romCell.append(el("span", "rs-pill rs-pill-muted", r.error ? "Error" : "Not loaded"));
+        if (r.error) romCell.title = r.error;
+      }
+      const shaBadge = formatRegionShaBadge(r);
+      const shaCell = el("td");
+      const shaPill = el("span", `rs-pill rs-pill-${shaBadge.kind}`, shaBadge.text);
+      const fullSha = r.rom_sha256 || r.expected_sha256 || "";
+      if (fullSha) {
+        shaPill.title = r.expected_sha256 && r.rom_sha256 && r.expected_sha256 !== r.rom_sha256
+          ? `Expected: ${r.expected_sha256}\nActual: ${r.rom_sha256}`
+          : fullSha;
+      }
+      shaCell.append(shaPill);
+      if (fullSha) shaCell.append(el("small", "rs-mono", fullSha.slice(0, 12)));
+      const sylphText = r.sylph_configured
+        ? (r.sylph_mode === "shared" ? `shared:${r.sylph_region || r.id}` : r.sylph_mode)
+        : "none";
+      const sylphCell = el("td", "rs-mono", sylphText);
+      const projCell = el("td", "", r.project_loaded ? "Loaded" : "—");
+      const actCell = el("td");
+      const actBar = el("div", "rs-bar");
+      if (r.rom_loaded) {
+        actBar.append(button("Capture SHA-256", async () => {
+          try {
+            await apiReq("PUT", `/api/regions/${encodeURIComponent(r.id)}`, { capture_sha256: true });
+            say(`Captured SHA-256 for region ${r.id}`);
+            await ctx.refreshStatus?.();
+            await refreshRegionsPanel();
+          } catch (e) { say(e.message, true); }
+        }));
+      }
+      if (r.declared && !r.primary) {
+        actBar.append(button("Delete", async () => {
+          try {
+            await apiReq("DELETE", `/api/regions/${encodeURIComponent(r.id)}`);
+            say(`Removed declared region ${r.id}`);
+            await ctx.refreshStatus?.();
+            await refreshRegionsPanel();
+          } catch (e) { say(e.message, true); }
+        }, "rs-danger"));
+      }
+      actCell.append(actBar);
+      tr.append(idCell, labelCell, roleCell, romCell, shaCell, sylphCell, projCell, actCell);
+      regTbody.append(tr);
+    }
+    regTable.append(regTbody);
+    regTableWrap.append(regTable);
+    regionsBox.append(regTableWrap);
+
+    const declDetails = el("details", "rs-reg-details");
+    declDetails.append(el("summary", "", "Declare / Update Region Metadata (BYOR)"));
+    const declForm = el("div", "rs-row");
+    const mkInput = (parent, lbl, placeholder = "") => {
+      const wrap = el("label", "", lbl);
+      const inp = el("input");
+      inp.placeholder = placeholder;
+      wrap.append(inp);
+      parent.append(wrap);
+      return inp;
+    };
+    const dId = mkInput(declForm, "ID (slug)", "jp");
+    const dLabel = mkInput(declForm, "Label", "JP 1.0");
+    const dRole = mkInput(declForm, "Role", "donor");
+    const dSha = mkInput(declForm, "Expected SHA-256 (optional)", "64 hex chars");
+    const dNotes = mkInput(declForm, "Notes (optional)", "Clean-room notes");
+    const dCapWrap = el("label", "rs-check-inline");
+    const dCap = el("input");
+    dCap.type = "checkbox";
+    dCapWrap.append(dCap, el("span", "", "Capture loaded SHA-256"));
+    declForm.append(dCapWrap);
+    declForm.append(button("Save Region", async () => {
+      const id = dId.value.trim();
+      if (!id) { say("Enter a region ID slug.", true); return; }
+      const payload = {};
+      if (dLabel.value.trim()) payload.label = dLabel.value.trim();
+      if (dRole.value.trim()) payload.role = dRole.value.trim();
+      if (dSha.value.trim()) payload.expected_sha256 = dSha.value.trim();
+      if (dNotes.value.trim()) payload.notes = dNotes.value.trim();
+      if (dCap.checked) payload.capture_sha256 = true;
+      try {
+        await apiReq("PUT", `/api/regions/${encodeURIComponent(id)}`, payload);
+        say(`Saved region ${id}`);
+        await ctx.refreshStatus?.();
+        await refreshRegionsPanel();
+      } catch (e) { say(e.message, true); }
+    }, "rs-primary"));
+    declDetails.append(declForm);
+    regionsBox.append(declDetails);
+
+    // Cross-region imports
+    const impHead = el("div", "rs-bar");
+    const verifyAllBtn = button("Verify All", async () => {
+      try {
+        const res = await ctx.post("/api/regions/imports/resolve", {});
+        for (const item of res?.results || []) {
+          importStatusById.set(item.id, item);
+        }
+        say(`Verified ${res.count} import(s): ${res.passed} ok, ${res.failed} failed`, res.failed > 0);
+        renderRegionsPanel();
+      } catch (e) { say(e.message, true); }
+    });
+    impHead.append(el("h3", "", `Cross-Region Imports (${importsData.length})`), verifyAllBtn);
+    regionsBox.append(impHead);
+
+    if (importsData.length === 0) {
+      regionsBox.append(el("p", "rs-muted", "No cross-region asset/code imports declared in ir/kintsugi/localization.json."));
+    } else {
+      const impWrap = el("div", "rs-table-wrap");
+      const impTable = el("table", "rs-data-table");
+      const iHead = el("thead");
+      const iHr = el("tr");
+      for (const col of ["ID", "Mapping", "Status", "Actions"]) iHr.append(el("th", "", col));
+      iHead.append(iHr);
+      impTable.append(iHead);
+      const iBody = el("tbody");
+      for (const imp of importsData) {
+        const tr = el("tr");
+        tr.append(el("td", "rs-mono", imp.id));
+        tr.append(el("td", "rs-mono", formatRegionMapping(imp)));
+        const stCell = el("td");
+        const st = importStatusById.get(imp.id);
+        if (!st) {
+          stCell.append(el("span", "rs-pill rs-pill-muted", "Not verified"));
+        } else if (st.ok) {
+          const pill = el("span", "rs-pill rs-pill-ok", `OK · ${st.bytes.toLocaleString()} B · ${(st.sha256 || "").slice(0, 8)}`);
+          if (st.sha256) pill.title = st.sha256;
+          stCell.append(pill);
+        } else {
+          const pill = el("span", "rs-pill rs-pill-danger", st.status || "error");
+          if (st.error) pill.title = st.error;
+          stCell.append(pill);
+        }
+        tr.append(stCell);
+        const aCell = el("td");
+        const aBar = el("div", "rs-bar");
+        aBar.append(button("Verify", async () => {
+          try {
+            const res = await ctx.post("/api/regions/imports/resolve", { ids: [imp.id] });
+            const item = res?.results?.[0];
+            if (item) importStatusById.set(imp.id, item);
+            say(item?.ok ? `Import ${imp.id}: OK` : `Import ${imp.id}: ${item?.error || "failed"}`, !item?.ok);
+            renderRegionsPanel();
+          } catch (e) { say(e.message, true); }
+        }));
+        aBar.append(button("Delete", async () => {
+          try {
+            await apiReq("DELETE", `/api/regions/imports/${encodeURIComponent(imp.id)}`);
+            importStatusById.delete(imp.id);
+            say(`Deleted import ${imp.id}`);
+            await refreshRegionsPanel();
+          } catch (e) { say(e.message, true); }
+        }, "rs-danger"));
+        aCell.append(aBar);
+        tr.append(aCell);
+        iBody.append(tr);
+      }
+      impTable.append(iBody);
+      impWrap.append(impTable);
+      regionsBox.append(impWrap);
+    }
+
+    const addImpDetails = el("details", "rs-reg-details");
+    addImpDetails.append(el("summary", "", "Add / Update Import"));
+    const addForm = el("div", "rs-row");
+    const iId = mkInput(addForm, "ID", "font_donor");
+    const iTarget = mkInput(addForm, "Target resource", "mods/font.bin");
+    const iSrcRegWrap = el("label", "", "Source region");
+    const iSrcReg = el("input");
+    iSrcReg.placeholder = listRegions[1]?.id || "jp";
+    iSrcRegWrap.append(iSrcReg);
+    addForm.append(iSrcRegWrap);
+    const iKindWrap = el("label", "", "Kind");
+    const iKind = el("select");
+    for (const k of ["asset", "code", "palette", "text", "map", "sprite", "audio", "raw"]) {
+      iKind.add(new Option(k, k));
+    }
+    iKindWrap.append(iKind);
+    addForm.append(iKindWrap);
+    const iModeWrap = el("label", "", "Mode");
+    const iMode = el("select");
+    for (const m of ["reference", "overlay", "patch"]) iMode.add(new Option(m, m));
+    iModeWrap.append(iMode);
+    addForm.append(iModeWrap);
+    const iSpan = mkInput(addForm, "Source span (hex)", "0x000000..0x0000FF");
+    const iRes = mkInput(addForm, "Or source resource", "ir/kintsugi/file.json");
+    const iNotes = mkInput(addForm, "Notes (optional)", "");
+    addForm.append(button("Save Import", async () => {
+      const payload = {
+        id: iId.value.trim(),
+        target_resource: iTarget.value.trim(),
+        source_region: iSrcReg.value.trim(),
+        kind: iKind.value,
+        mode: iMode.value,
+      };
+      if (iSpan.value.trim()) payload.source_span = iSpan.value.trim();
+      if (iRes.value.trim()) payload.source_resource = iRes.value.trim();
+      if (iNotes.value.trim()) payload.notes = iNotes.value.trim();
+      try {
+        await ctx.post("/api/regions/imports", payload);
+        say(`Saved import ${payload.id}`);
+        await refreshRegionsPanel();
+      } catch (e) { say(e.message, true); }
+    }, "rs-primary"));
+    addImpDetails.append(addForm);
+    regionsBox.append(addImpDetails);
+
+    // Quick cross-region ROM byte diff tool
+    regionsBox.append(el("h3", "", "Cross-Region ROM Byte Diff"));
+    const diffRow = el("div", "rs-row");
+    const diffAWrap = el("label", "", "Region A");
+    const diffA = el("select");
+    const diffBWrap = el("label", "", "Region B");
+    const diffB = el("select");
+    for (const r of listRegions) {
+      diffA.add(new Option(`${r.label || r.id} (${r.id})`, r.id));
+      diffB.add(new Option(`${r.label || r.id} (${r.id})`, r.id));
+    }
+    if (listRegions.length >= 2) diffB.value = listRegions[1].id;
+    diffAWrap.append(diffA);
+    diffBWrap.append(diffB);
+    diffRow.append(diffAWrap, diffBWrap);
+    const diffOffA = mkInput(diffRow, "Offset A", "0x000000");
+    diffOffA.value = "0x000000";
+    const diffOffB = mkInput(diffRow, "Offset B (blank = A)", "");
+    const diffLen = mkInput(diffRow, "Length (1–65536)", "256");
+    diffLen.value = "256";
+    const diffOut = el("div", "rs-diff-out");
+    diffRow.append(button("Compare", async () => {
+      diffOut.replaceChildren(el("p", "rs-muted", "Comparing…"));
+      const ra = diffA.value;
+      const rb = diffB.value;
+      if (!ra || !rb) {
+        diffOut.replaceChildren(el("p", "rs-error", "Select two regions to compare."));
+        return;
+      }
+      const params = new URLSearchParams({
+        other: rb,
+        offset: diffOffA.value.trim() || "0",
+        length: diffLen.value.trim() || "256",
+      });
+      if (diffOffB.value.trim()) params.set("other_offset", diffOffB.value.trim());
+      try {
+        const res = await ctx.get(`/api/regions/${encodeURIComponent(ra)}/diff?${params.toString()}`);
+        diffOut.replaceChildren();
+        const summary = `${res.diff_count} difference(s) across ${res.length} byte(s)` +
+          (res.truncated ? ` (showing first ${res.diffs.length})` : "");
+        diffOut.append(el("p", "rs-muted", summary));
+        if (res.diffs.length > 0) {
+          const dt = el("table", "rs-data-table");
+          const dh = el("thead");
+          const dhr = el("tr");
+          for (const c of ["+Idx", `${ra} Offset`, ra, `${rb} Offset`, rb]) dhr.append(el("th", "", c));
+          dh.append(dhr);
+          dt.append(dh);
+          const dbd = el("tbody");
+          for (const d of res.diffs) {
+            const tr = el("tr");
+            tr.append(
+              el("td", "rs-mono", `+${d.index}`),
+              el("td", "rs-mono", d.offset_hex),
+              el("td", "rs-mono", d.a_hex),
+              el("td", "rs-mono", d.other_offset_hex),
+              el("td", "rs-mono", d.b_hex)
+            );
+            dbd.append(tr);
+          }
+          dt.append(dbd);
+          const wrap = el("div", "rs-table-wrap");
+          wrap.append(dt);
+          diffOut.append(wrap);
+        }
+      } catch (e) {
+        diffOut.replaceChildren(el("p", "rs-error", e.message));
+      }
+    }));
+    regionsBox.append(diffRow, diffOut);
+  }
+
   function openPanel(name) {
     tool = name;
     fieldUpdates = [];
     showTool(name);
     panel.scrollTop = 0;
     edit.replaceChildren();
-    edit.hidden = name === "Lab";
-    lab.hidden = !edit.hidden;
+    edit.hidden = name === "Lab" || name === "Regions";
+    lab.hidden = name !== "Lab";
+    regionsBox.hidden = name !== "Regions";
     if (name === "Symbol") symbolPanel();
     if (name === "References") referencesPanel();
     if (name === "Evidence") evidencePanel();
+    if (name === "Regions") refreshRegionsPanel();
     if (name === "Lab" && !labCleanup) {
       const current = session;
       lab.replaceChildren();
@@ -411,7 +799,7 @@ export async function mountResearch(container, ctx) {
         : draft);
       let entry;
       try { entry = getEntry(); } catch { entry = selected || null; }
-      labCleanup = mountLab(lab, { ctx, entry, rom: db.rom, getEntry, append(patch) {
+      labCleanup = mountLab(lab, { ctx: regionCtx, entry, rom: db.rom, getEntry, append(patch) {
         if (current !== session || dead) return;
         for (const key of ["evidence", "steps", "regressions"]) draft[key].push(...(patch[key] || []));
         change();
@@ -438,7 +826,33 @@ export async function mountResearch(container, ctx) {
   const forward = button("+80", () => inspect({ ...cursor, address: cursor.address + 128 }));
   back.title = "Previous 128 bytes";
   forward.title = "Next 128 bytes";
-  form.append(back, forward);
+  const regionSel = el("select");
+  regionSel.setAttribute("data-region", "");
+  regionSel.setAttribute("aria-label", "Analysis region");
+  function syncRegionSelect() {
+    regionSel.hidden = knownRegions.length <= 1;
+    regionSel.replaceChildren();
+    for (const r of knownRegions) {
+      regionSel.add(new Option(`${r.label || r.id} (${r.id})`, r.id));
+    }
+    regionSel.value = currentRegion;
+  }
+  syncRegionSelect();
+  regionSel.onchange = () => {
+    const next = regionSel.value || primaryRegion;
+    if (next === currentRegion) return;
+    if (typeof ctx.setRegion === "function") {
+      Promise.resolve(ctx.setRegion(next)).then(ok => {
+        if (ok === false && !dead) regionSel.value = currentRegion;
+      });
+      return;
+    }
+    currentRegion = next;
+    labCleanup?.();
+    labCleanup = null;
+    load();
+  };
+  form.append(back, forward, regionSel);
   async function inspect(target) {
     const token = ++request;
     cursor = target;
@@ -456,7 +870,7 @@ export async function mountResearch(container, ctx) {
     view.textContent = "Reading…";
     try {
       if (target.address >= limit) throw new Error("Address outside this range.");
-      const data = await ctx.post(`${API}/inspect`, { ...target, length: Math.min(128, limit - target.address) });
+      const data = await ctx.post(rUrl(`${API}/inspect`), { ...target, length: Math.min(128, limit - target.address) });
       if (dead || token !== request) return;
       inspection = data;
       fieldUpdates.forEach(fn => fn());
@@ -553,7 +967,7 @@ export async function mountResearch(container, ctx) {
     const box = q("[data-coverage]");
     box.textContent = "Checking ROM coverage…";
     try {
-      const data = await ctx.post(`${API}/coverage`, {});
+      const data = await ctx.post(rUrl(`${API}/coverage`), {});
       if (dead || id !== coverageId) return;
       const romSize = data.rom_size_bytes;
       const active = data.coverage?.active_rom_bytes;

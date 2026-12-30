@@ -12,13 +12,15 @@ import sozo.kintsugi.json.JsonObject;
 import sozo.kintsugi.json.JsonParser;
 import sozo.plugin.api.SozoGamePlugin;
 import sozo.plugin.api.SozoPluginRegistry;
+import sozo.sozostudio.plugin.RegionContext;
 import sozo.sozostudio.plugin.SozoStudioPlugin;
 import sozo.sozostudio.plugin.SozoStudioPluginRegistry;
 import sozo.sozostudio.plugin.StudioSession;
 
 /**
  * Pure game-agnostic host coordinating {@link SozoPluginRegistry}, {@link
- * SozoStudioPluginRegistry}, {@link StudioSession}, and {@link CorePaletteStore}.
+ * SozoStudioPluginRegistry}, {@link StudioSession}, {@link CorePaletteStore}, {@link
+ * LocalizationStore}, and {@link CrossRegionResolver}.
  */
 public final class CoreStudioHost {
   private final SozoStudioServer.Config config;
@@ -26,6 +28,9 @@ public final class CoreStudioHost {
   private final SozoStudioPlugin studioPlugin;
   private final StudioSession session;
   private final CorePaletteStore paletteStore;
+  private final LocalizationStore localizationStore;
+  private final CrossRegionResolver crossRegionResolver;
+  private final RegionContext regionContext;
 
   /** Detected {@link SozoGamePlugin} and its enabled capabilities. */
   public record PluginSnapshot(
@@ -74,7 +79,53 @@ public final class CoreStudioHost {
         pluginOverride != null
             ? pluginOverride
             : SozoStudioPluginRegistry.loadDefault().resolve(config.gameId(), gamePlugin.id());
+    this.localizationStore = new LocalizationStore(config.kintsugiDir(), config.primaryRegion());
+    this.crossRegionResolver = new CrossRegionResolver(config, this.localizationStore);
+    this.regionContext =
+        new RegionContext() {
+          @Override
+          public String primaryRegion() {
+            return config.primaryRegion();
+          }
+
+          @Override
+          public List<String> regionIds() {
+            return config.regionIds();
+          }
+
+          @Override
+          public Path romPath(String regionId) {
+            return config.regionRomPath(regionId);
+          }
+
+          @Override
+          public byte[] readRomBytes(String regionId) throws IOException {
+            return crossRegionResolver.readRomBytes(regionId);
+          }
+
+          @Override
+          public byte[] readRomSlice(String regionId, long offset, int length) throws IOException {
+            return crossRegionResolver.readRomSlice(regionId, offset, length);
+          }
+
+          @Override
+          public Path projectDir(String regionId) {
+            RegionBinding binding = config.regionBinding(regionId);
+            return binding != null ? binding.projectDir() : null;
+          }
+
+          @Override
+          public LocalizationStore localizationStore() {
+            return localizationStore;
+          }
+
+          @Override
+          public CrossRegionResolver resolver() {
+            return crossRegionResolver;
+          }
+        };
     this.session = studioPlugin.createSession(config);
+    this.session.attachRegions(this.regionContext);
     this.paletteStore = new CorePaletteStore(config.kintsugiDir(), studioPlugin);
   }
 
@@ -98,6 +149,18 @@ public final class CoreStudioHost {
     return paletteStore;
   }
 
+  public LocalizationStore localizationStore() {
+    return localizationStore;
+  }
+
+  public CrossRegionResolver crossRegionResolver() {
+    return crossRegionResolver;
+  }
+
+  public RegionContext regionContext() {
+    return regionContext;
+  }
+
   public boolean hasKintsugi() {
     return Files.isRegularFile(config.kintsugiDir().resolve("manifest.json"))
         || Files.isRegularFile(config.kintsugiDir().resolve("maps/index.json"));
@@ -115,7 +178,7 @@ public final class CoreStudioHost {
     }
 
     Optional<SozoGamePlugin> detected = Optional.empty();
-    Path baseRom = config.baseRomPath();
+    Path baseRom = config.regionRomPath(config.primaryRegion());
     if (baseRom != null && Files.isRegularFile(baseRom)) {
       try {
         detected = registry.detect(Files.readAllBytes(baseRom));

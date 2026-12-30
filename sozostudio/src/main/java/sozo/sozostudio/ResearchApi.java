@@ -1,5 +1,6 @@
 package sozo.sozostudio;
 
+import static sozo.sozostudio.StudioHttpUtil.parseQuery;
 import static sozo.sozostudio.StudioHttpUtil.sendError;
 import static sozo.sozostudio.StudioHttpUtil.sendJson;
 
@@ -15,6 +16,8 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ConcurrentModificationException;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -36,30 +39,61 @@ final class ResearchApi {
           "\"(?:[^\"\\\\]++|\\\\.)*+\"|(-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
   private final SozoStudioServer.Config config;
   private final ResearchTools tools;
+  private final CrossRegionResolver resolver;
   private ResearchStore store;
+  private final Map<String, ResearchStore> regionStores = new LinkedHashMap<>();
 
   ResearchApi(SozoStudioServer.Config config, ResearchTools tools) {
-    this.config = config;
-    this.tools = tools;
+    this(config, tools, null);
   }
 
-  private synchronized ResearchStore store() throws IOException {
-    if (store == null) {
-      store = new ResearchStore(config.projectDir(), identity(config));
+  ResearchApi(SozoStudioServer.Config config, ResearchTools tools, CrossRegionResolver resolver) {
+    this.config = config;
+    this.tools = tools;
+    this.resolver = resolver;
+  }
+
+  private synchronized ResearchStore store(String regionId) throws IOException {
+    if (regionId == null || regionId.equals(config.primaryRegion())) {
+      if (store == null) {
+        store = new ResearchStore(config.projectDir(), identity(config));
+      }
+      return store;
     }
-    return store;
+    ResearchStore existing = regionStores.get(regionId);
+    if (existing == null) {
+      existing = new ResearchStore(config.projectDir(), identityForRegion(config, regionId));
+      regionStores.put(regionId, existing);
+    }
+    return existing;
   }
 
   static String identity(SozoStudioServer.Config config) throws IOException {
+    return identityForRom(config.baseRomPath(), config.projectDir(), null);
+  }
+
+  static String identityForRegion(SozoStudioServer.Config config, String regionId)
+      throws IOException {
+    if (regionId == null || regionId.equals(config.primaryRegion())) {
+      return identity(config);
+    }
+    return identityForRom(config.regionRomPath(regionId), config.projectDir(), regionId);
+  }
+
+  private static String identityForRom(Path rom, Path projectDir, String regionSuffix)
+      throws IOException {
     MessageDigest digest;
     try {
       digest = MessageDigest.getInstance("SHA-256");
     } catch (NoSuchAlgorithmException e) {
       throw new AssertionError(e);
     }
-    Path rom = config.baseRomPath();
     if (rom == null || Files.notExists(rom)) {
-      digest.update(config.projectDir().toString().getBytes(StandardCharsets.UTF_8));
+      digest.update(projectDir.toString().getBytes(StandardCharsets.UTF_8));
+      if (regionSuffix != null) {
+        digest.update((byte) 0);
+        digest.update(regionSuffix.getBytes(StandardCharsets.UTF_8));
+      }
       return "project:" + HexFormat.of().formatHex(digest.digest());
     }
     long size = Files.size(rom);
@@ -80,8 +114,25 @@ final class ResearchApi {
       sendError(exchange, 404, "Unknown research endpoint");
       return;
     }
+    String rawRegion = parseQuery(exchange.getRequestURI().getRawQuery()).get("region");
+    String targetRegion = null;
+    if (rawRegion != null && !rawRegion.isBlank()) {
+      String trimmed = rawRegion.trim();
+      if (!trimmed.equals(config.primaryRegion())) {
+        RegionBinding.validateId(trimmed);
+        boolean known =
+            config.regionBinding(trimmed) != null
+                || (resolver != null && resolver.hasRegion(trimmed));
+        if (!known) {
+          sendError(exchange, 404, "Unknown region: " + trimmed);
+          return;
+        }
+        targetRegion = trimmed;
+      }
+    }
+    final String selectedRegion = targetRegion;
     if (records && "GET".equals(method)) {
-      sendJson(exchange, 200, store().read());
+      sendJson(exchange, 200, store(selectedRegion).read());
       return;
     }
     if (!"POST".equals(method)) {
@@ -103,11 +154,16 @@ final class ResearchApi {
     JsonObject response;
     try {
       if (records) {
-        response = store().update(request);
+        response = store(selectedRegion).update(request);
       } else if ("experiment".equals(operation)) {
-        response = ResearchExperiment.run(this::experimentTool, request);
+        response =
+            ResearchExperiment.run(
+                (tool, args) -> experimentTool(selectedRegion, tool, args), request);
       } else {
-        ResearchInspect inspect = new ResearchInspect(this::inspectTool, config.baseRomPath());
+        Path rom =
+            selectedRegion == null ? config.baseRomPath() : config.regionRomPath(selectedRegion);
+        ResearchInspect inspect =
+            new ResearchInspect((tool, args) -> inspectTool(selectedRegion, tool, args), rom);
         response = inspect.handle(operation, request);
       }
     } catch (ConcurrentModificationException stale) {
@@ -123,18 +179,19 @@ final class ResearchApi {
     sendJson(exchange, 200, response);
   }
 
-  private JsonObject experimentTool(String tool, JsonObject args) throws IOException {
+  private JsonObject experimentTool(String regionId, String tool, JsonObject args)
+      throws IOException {
     if (!"sylph_probe".equals(tool) || !PROBE_OPERATIONS.contains(args.getString("op"))) {
       throw new IllegalArgumentException("Unsupported experiment operation");
     }
-    return tools.call(tool, args);
+    return tools.call(regionId, tool, args);
   }
 
-  private JsonObject inspectTool(String tool, JsonObject args) throws IOException {
+  private JsonObject inspectTool(String regionId, String tool, JsonObject args) throws IOException {
     if (!INSPECT_TOOLS.contains(tool)) {
       throw new IllegalArgumentException("Unsupported inspection tool: " + tool);
     }
-    return tools.call(tool, args);
+    return tools.call(regionId, tool, args);
   }
 
   // The project JSON model only supports signed integers. Preserve decimal telemetry and

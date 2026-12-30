@@ -1014,6 +1014,41 @@ kbd {
   padding: 6px 12px;
   gap: 6px;
 }
+.ide-ab-region-bar {
+  background: var(--panel);
+  padding: 6px 12px;
+  gap: 6px;
+}
+.ide-ab-pair-input {
+  width: 120px;
+  padding: 3px 7px;
+  font-family: var(--font-mono);
+}
+.ide-region-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 11px;
+  color: var(--muted);
+}
+.ide-region-select {
+  background: transparent;
+  color: var(--text);
+  border: 0;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  outline: none;
+  cursor: pointer;
+  max-width: 112px;
+}
+.ide-region-select option {
+  background: var(--panel);
+  color: var(--text);
+}
 .ide-ab-rom-label {
   font-size: 11px;
   font-weight: 650;
@@ -1206,4 +1241,6 @@ kbd {
   .ide-brand { min-width: 0; }
   .ide-topbar { gap: 4px; padding-inline: 6px; }
   .ide-view-btn { padding-inline: 6px; }
+  .ide-region-tag { display: none; }
+  .ide-region-select { max-width: 78px; }
 }

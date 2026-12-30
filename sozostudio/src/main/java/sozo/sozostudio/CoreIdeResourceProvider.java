@@ -42,10 +42,21 @@ public final class CoreIdeResourceProvider {
   private static final int MAX_PREVIEW_PNG_BYTES = 8 * 1024 * 1024;
 
   private final SozoStudioServer.Config config;
+  private final boolean readOnly;
   private final Object lock = new Object();
 
   public CoreIdeResourceProvider(SozoStudioServer.Config config) {
+    this(config, false);
+  }
+
+  public CoreIdeResourceProvider(SozoStudioServer.Config config, boolean readOnly) {
     this.config = Objects.requireNonNull(config, "config");
+    this.readOnly = readOnly;
+  }
+
+  /** Creates a read-only resource provider confined to a secondary region's project directory. */
+  public static CoreIdeResourceProvider forRegion(Path projectDir) {
+    return new CoreIdeResourceProvider(SozoStudioServer.Config.forProject(projectDir), true);
   }
 
   public record DiscoveredEntry(
@@ -87,15 +98,41 @@ public final class CoreIdeResourceProvider {
     }
     synchronized (lock) {
       DiscoveredEntry entry = scanProjectUnlocked().get(id);
-      if (entry == null || !Files.isRegularFile(entry.file())) {
+      if (entry == null || !isConfinedRegularFile(entry.file())) {
         return null;
       }
       return encodeDetail(entry);
     }
   }
 
+  private boolean isConfinedRegularFile(Path file) throws IOException {
+    Path projDir = config.projectDir().toAbsolutePath().normalize();
+    if (!Files.isDirectory(projDir)) {
+      return false;
+    }
+    Path norm = file.toAbsolutePath().normalize();
+    if (!norm.startsWith(projDir) || Files.isSymbolicLink(norm)) {
+      return false;
+    }
+    if (!Files.isRegularFile(norm, LinkOption.NOFOLLOW_LINKS)) {
+      return false;
+    }
+    Path cur = projDir;
+    for (Path segment : projDir.relativize(norm)) {
+      cur = cur.resolve(segment);
+      if (Files.isSymbolicLink(cur)) {
+        return false;
+      }
+    }
+    Path realRoot = projDir.toRealPath();
+    return norm.toRealPath().startsWith(realRoot);
+  }
+
   public SaveResult saveResource(String id, String newText, String expectedRevision)
       throws IOException {
+    if (readOnly) {
+      return new SaveResult(false, 403, "Secondary region resources are read-only", null);
+    }
     if (id == null || id.isBlank()) {
       return new SaveResult(false, 400, "Missing required field: id", null);
     }
@@ -327,8 +364,10 @@ public final class CoreIdeResourceProvider {
                   subFolder("Mods/Lua", rel),
                   f,
                   "lua",
-                  true,
-                  "Editable Lua overlay under mods/. Saved directly with revision check.");
+                  !readOnly,
+                  readOnly
+                      ? "Read-only secondary-region Lua overlay under mods/."
+                      : "Editable Lua overlay under mods/. Saved directly with revision check.");
             }
             if (lower.endsWith(".map.patch.json")) {
               return new DiscoveredEntry(
@@ -338,8 +377,10 @@ public final class CoreIdeResourceProvider {
                   subFolder("Mods/Maps", rel),
                   f,
                   "json",
-                  true,
-                  "Editable clean-room map patch overlay under mods/.");
+                  !readOnly,
+                  readOnly
+                      ? "Read-only secondary-region map patch overlay under mods/."
+                      : "Editable clean-room map patch overlay under mods/.");
             }
             if (lower.endsWith(".sprite.patch.json")) {
               return new DiscoveredEntry(
@@ -349,8 +390,10 @@ public final class CoreIdeResourceProvider {
                   subFolder("Mods/Sprites", rel),
                   f,
                   "json",
-                  true,
-                  "Editable clean-room sprite patch overlay under mods/.");
+                  !readOnly,
+                  readOnly
+                      ? "Read-only secondary-region sprite patch overlay under mods/."
+                      : "Editable clean-room sprite patch overlay under mods/.");
             }
             if (lower.endsWith(".json") || lower.endsWith(".txt") || lower.endsWith(".toml")) {
               return new DiscoveredEntry(
@@ -360,8 +403,10 @@ public final class CoreIdeResourceProvider {
                   subFolder("Mods/Data", rel),
                   f,
                   lower.endsWith(".json") ? "json" : "text",
-                  true,
-                  "Editable overlay file under mods/.");
+                  !readOnly,
+                  readOnly
+                      ? "Read-only secondary-region overlay file under mods/."
+                      : "Editable overlay file under mods/.");
             }
             return null;
           });

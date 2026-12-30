@@ -63,6 +63,22 @@ public interface StudioSession {
   /** Optional CLI startup lines printed by {@code SozoStudioCli}. */
   default void printStartupSummary(PrintStream out) throws IOException {}
 
+  /**
+   * Optional hook invoked once when the Studio host initializes, providing read-only access to
+   * configured multi-region BYOR ROMs, donor project directories, and {@code
+   * localization.json}-backed cross-region import resolution.
+   */
+  default void attachRegions(RegionContext ctx) throws IOException {}
+
+  /**
+   * Whether this session directly handles non-primary {@code ?region=<id>} parameters on {@code
+   * /api/ide/*} requests. Defaults to {@code false} so Core serves non-primary region reads from
+   * that region's bound project directory without silently returning primary-region files.
+   */
+  default boolean supportsRegionIde() {
+    return false;
+  }
+
   /** Minimal game-agnostic summary of a packed ROM returned to Core for hot-reloading. */
   record PackOutcomeSummary(
       Path outputRom,

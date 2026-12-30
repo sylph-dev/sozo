@@ -128,8 +128,16 @@ async function loadStatus() {
   }
   const projName = (s.project_dir || "").split(/[\\/]/).filter(Boolean).pop() || s.project_dir;
   $("status-project").textContent = projName;
-  $("cmp-status-a").textContent = s.sylph_enabled ? `Sylph A: ${s.sylph_url}` : "Sylph A: disabled";
-  $("cmp-status-b").textContent = s.sylph_compare_enabled ? `Sylph B: ${s.sylph_compare_url}` : "Sylph B: disabled";
+  const configuredRegions = Array.isArray(s.regions)
+    ? s.regions.filter((r) => r && r.sylph_configured)
+    : [];
+  if (configuredRegions.length >= 2 && !s.sylph_compare_enabled) {
+    $("cmp-status-a").textContent = `Region A: ${configuredRegions[0].label || configuredRegions[0].id} (${configuredRegions[0].id})`;
+    $("cmp-status-b").textContent = `Region B: ${configuredRegions[1].label || configuredRegions[1].id} (${configuredRegions[1].id})`;
+  } else {
+    $("cmp-status-a").textContent = s.sylph_enabled ? `Sylph A: ${s.sylph_url}` : "Sylph A: disabled";
+    $("cmp-status-b").textContent = s.sylph_compare_enabled ? `Sylph B: ${s.sylph_compare_url}` : "Sylph B: disabled";
+  }
 }
 
 async function loadPalettesList() {
@@ -244,15 +252,26 @@ async function pokePalette(silent = false) {
 function ensureCompareConnected(force = false) {
   const s = state.status;
   if (!s) return;
-  const hasA = Boolean(s.sylph_enabled);
-  const hasB = Boolean(s.sylph_compare_enabled);
+  const configuredRegions = Array.isArray(s.regions)
+    ? s.regions.filter((r) => r && r.sylph_configured)
+    : [];
+  const useRegions = configuredRegions.length >= 2 && !s.sylph_compare_enabled;
+  const hasA = Boolean(s.sylph_enabled) || useRegions;
+  const hasB = Boolean(s.sylph_compare_enabled) || useRegions;
   $("cmp-unconfigured").classList.toggle("hidden", hasA || hasB);
   $("cmp-viewport").classList.toggle("hidden", !hasA && !hasB);
   if (!hasA && !hasB) return;
   if (!state.cmpConnected || force) {
     state.cmpConnected = true;
-    if (hasA) $("cmp-iframe-a").src = "/embed/sylph-a/?view=play&embed=1";
-    if (hasB) $("cmp-iframe-b").src = "/embed/sylph-b/?view=play&embed=1&muted=1";
+    if (useRegions) {
+      const ra = configuredRegions[0];
+      const rb = configuredRegions[1];
+      $("cmp-iframe-a").src = `/embed/sylph-region/${encodeURIComponent(ra.id)}/?view=play&embed=1&region=${encodeURIComponent(ra.sylph_region || ra.id)}`;
+      $("cmp-iframe-b").src = `/embed/sylph-region/${encodeURIComponent(rb.id)}/?view=play&embed=1&region=${encodeURIComponent(rb.sylph_region || rb.id)}&muted=1`;
+    } else {
+      if (hasA) $("cmp-iframe-a").src = "/embed/sylph-a/?view=play&embed=1";
+      if (hasB) $("cmp-iframe-b").src = "/embed/sylph-b/?view=play&embed=1&muted=1";
+    }
   }
   applyCompareLayout();
 }
@@ -288,8 +307,9 @@ function applyCompareLayout() {
 function broadcastKey(code, down) {
   if (!$("cmp-lockstep-toggle").checked) return;
   const msg = { type: "sylph:key", code, down };
-  try { $("cmp-iframe-a").contentWindow?.postMessage(msg, "*"); } catch {}
-  try { $("cmp-iframe-b").contentWindow?.postMessage(msg, "*"); } catch {}
+  const origin = window.location?.origin && window.location.origin !== "null" ? window.location.origin : "*";
+  try { $("cmp-iframe-a").contentWindow?.postMessage(msg, origin); } catch {}
+  try { $("cmp-iframe-b").contentWindow?.postMessage(msg, origin); } catch {}
 }
 
 document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));

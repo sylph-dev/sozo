@@ -13,6 +13,9 @@ import {
   formatRomSwapStatus,
   postSylphSyncState,
   formatSyncStateStatus,
+  buildCompareSources,
+  formatLockstepDiff,
+  saveOrLoadPair,
 } from "./play.js";
 import { mountAssist } from "./assist.js";
 
@@ -32,6 +35,9 @@ const PLUGIN_URL_PREFIX = "/plugin/";
 
 const state = {
   status: null,
+  primaryRegion: "main",
+  regions: [],
+  activeRegion: "main",
   resources: [],
   byId: new Map(),
   backlinks: new Map(), // targetId -> [{ fromId, fromLabel, line }]
@@ -126,11 +132,16 @@ async function apiGet(url) {
 }
 
 async function apiPost(url, body = {}) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  return apiRequest("POST", url, body);
+}
+
+async function apiRequest(method, url, body = undefined) {
+  const opts = { method };
+  if (body !== undefined) {
+    opts.headers = { "Content-Type": "application/json" };
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
   const text = await res.text();
   let data;
   try { data = JSON.parse(text); } catch { data = { error: text }; }
@@ -141,6 +152,93 @@ async function apiPost(url, body = {}) {
     throw err;
   }
   return data;
+}
+
+function regionQuery(url, region = state.activeRegion) {
+  if (!region || region === state.primaryRegion) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}region=${encodeURIComponent(region)}`;
+}
+
+function updateProjectStatusLabel() {
+  const s = state.status || {};
+  const projName = (s.project_dir || "").split(/[\\/]/).filter(Boolean).pop() || s.project_dir || "—";
+  const suffix =
+    state.activeRegion && state.activeRegion !== state.primaryRegion
+      ? ` · [${state.activeRegion}]`
+      : "";
+  $("sb-project").textContent = `Project: ${projName}${suffix}`;
+}
+
+function renderRegionSelector() {
+  const wrap = $("ide-region-wrap");
+  const sel = $("ide-region-select");
+  if (!wrap || !sel) return;
+  const list = state.regions;
+  const show = Array.isArray(list) && list.length > 1;
+  wrap.classList.toggle("hidden", !show);
+  if (typeof sel.replaceChildren === "function") sel.replaceChildren();
+  for (const r of list) {
+    if (!r || typeof r.id !== "string") continue;
+    const opt = document.createElement("option");
+    opt.value = r.id;
+    opt.textContent = r.primary ? `${r.label || r.id} (${r.id}) ★` : `${r.label || r.id} (${r.id})`;
+    sel.appendChild(opt);
+  }
+  sel.value = state.activeRegion;
+}
+
+async function switchActiveRegion(nextRegion) {
+  const target = nextRegion || state.primaryRegion;
+  if (target === state.activeRegion) return true;
+  if (!canLeaveEditors()) {
+    const sel = $("ide-region-select");
+    if (sel) sel.value = state.activeRegion;
+    return false;
+  }
+  closeSplit();
+  state.researchDirty = false;
+  state.activeRegion = target;
+  state.openTabs = [];
+  state.activeId = null;
+  state.history = [];
+  state.historyIdx = -1;
+  updateHistoryButtons();
+  renderRegionSelector();
+  updateProjectStatusLabel();
+  $("sb-resource").textContent = "";
+  $("ide-res-bar").classList.add("hidden");
+  const mount = resetResourceMount();
+  const empty = document.createElement("div");
+  empty.className = "ide-empty";
+  const h2 = document.createElement("h2");
+  h2.textContent = `Region: ${target}`;
+  const p = document.createElement("p");
+  p.textContent = "Select a resource from the Explorer or switch back to the primary region.";
+  empty.appendChild(h2);
+  empty.appendChild(p);
+  mount.replaceChildren(empty);
+  renderTabs();
+  try {
+    await loadResourceIndex();
+  } catch (err) {
+    state.resources = [];
+    state.byId.clear();
+    state.backlinks.clear();
+    $("explorer-count").textContent = "0";
+    renderKindFilterBar();
+    const tree = $("explorer-tree");
+    const msgWrap = document.createElement("div");
+    msgWrap.className = "ide-empty";
+    const mp = document.createElement("p");
+    mp.textContent = err.message || `No resources available for region ${target}.`;
+    msgWrap.appendChild(mp);
+    tree.replaceChildren(msgWrap);
+    notify(err.message, "warn");
+  }
+  if (state.wsView === "research" || state.wsView === "palettes") {
+    switchWorkspaceView(state.wsView);
+  }
+  return true;
 }
 
 function isTabDirty(id) {
@@ -573,12 +671,27 @@ async function loadStatus() {
     $("ide-brand-dot").style.background = sp.brand_accent;
   }
   registerPluginWorkspaceViews(sp.workspace_views);
-  const projName = (s.project_dir || "").split(/[\\/]/).filter(Boolean).pop() || s.project_dir || "—";
-  $("sb-project").textContent = `Project: ${projName}`;
+  const prevRegionKey = JSON.stringify(state.regions.map((r) => [r?.id, r?.sylph_configured, r?.sylph_mode, r?.sylph_region]));
+  state.primaryRegion = typeof s.primary_region === "string" && s.primary_region ? s.primary_region : "main";
+  state.regions = Array.isArray(s.regions) ? s.regions : [];
+  const nextRegionKey = JSON.stringify(state.regions.map((r) => [r?.id, r?.sylph_configured, r?.sylph_mode, r?.sylph_region]));
+  if (prevRegionKey !== nextRegionKey && state.wsView !== "compare") {
+    state.cmpMounted = false;
+  }
+  if (
+    !state.activeRegion ||
+    (state.regions.length > 0 && !state.regions.some((r) => r && r.id === state.activeRegion))
+  ) {
+    state.activeRegion = state.primaryRegion;
+  } else if (state.regions.length === 0) {
+    state.activeRegion = state.primaryRegion;
+  }
+  renderRegionSelector();
+  updateProjectStatusLabel();
 }
 
 async function loadResourceIndex(current = () => true) {
-  const data = await apiGet("/api/ide/resources");
+  const data = await apiGet(regionQuery("/api/ide/resources"));
   if (!current()) return;
   state.resources = Array.isArray(data.resources) ? data.resources : [];
   state.byId.clear();
@@ -749,6 +862,14 @@ function makeComponentCtx(resource, detail, line, current, split = null) {
     },
     get: apiGet,
     post: apiPost,
+    put: (url, body = {}) => apiRequest("PUT", url, body),
+    del: (url) => apiRequest("DELETE", url),
+    get activeRegion() { return state.activeRegion; },
+    get primaryRegion() { return state.primaryRegion; },
+    get regions() { return state.regions; },
+    regionQuery: (url) => regionQuery(url),
+    setRegion: (id) => current() && switchActiveRegion(id),
+    refreshStatus: () => loadStatus(),
     markDirty: dirty => {
       if (!current()) return;
       if (split) {
@@ -792,7 +913,7 @@ async function openSplit(id, line = null, reload = false) {
   layoutPanel('split');
   persist();
   try {
-    const detail = await apiGet(`/api/ide/resource?id=${encodeURIComponent(id)}`);
+    const detail = await apiGet(regionQuery(`/api/ide/resource?id=${encodeURIComponent(id)}`));
     if (!current()) return;
     if (typeof detail.text !== 'string') throw new Error('Resource does not contain a script.');
     const ctx = makeComponentCtx(resource, detail, line, current, split);
@@ -857,7 +978,7 @@ async function openResource(id, line = null, opts = {}) {
 
   let detail;
   try {
-    detail = await apiGet(`/api/ide/resource?id=${encodeURIComponent(id)}`);
+    detail = await apiGet(regionQuery(`/api/ide/resource?id=${encodeURIComponent(id)}`));
   } catch (err) {
     if (!current()) return;
     owner.pending = false;
@@ -1312,9 +1433,10 @@ function hexToBgr555(h) {
 
 async function mountGenericPaletteLab(container, resource, current) {
   container.replaceChildren();
+  const isSecondaryRegion = Boolean(state.activeRegion && state.activeRegion !== state.primaryRegion);
   let list = [];
   try {
-    const res = await apiGet("/api/palettes");
+    const res = await apiGet(regionQuery("/api/palettes"));
     list = res.palettes || [];
   } catch (err) {
     if (!current()) return;
@@ -1360,7 +1482,7 @@ async function mountGenericPaletteLab(container, resource, current) {
     setEnabled(false);
     grid.textContent = "Loading…";
     try {
-      const d = await apiGet(`/api/palettes/${encodeURIComponent(pid)}`);
+      const d = await apiGet(regionQuery(`/api/palettes/${encodeURIComponent(pid)}`));
       if (!current() || request !== selection) return;
       if (d.id !== pid) throw new Error("Unexpected palette id");
       palRows = d.rows.map((r) => r.map((c) => parseInt(String(c).replace(/^0x/i, ""), 16) & 0x7fff));
@@ -1370,6 +1492,10 @@ async function mountGenericPaletteLab(container, resource, current) {
       drawPal();
       curPal = d;
       setEnabled(true);
+      if (isSecondaryRegion) {
+        container.querySelector("#ide-pal-save").disabled = true;
+        container.querySelector("#ide-pal-reload").disabled = true;
+      }
     } catch (err) {
       if (current() && request === selection) grid.textContent = err.message;
     }
@@ -1437,12 +1563,23 @@ async function mountGenericPaletteLab(container, resource, current) {
 function mountGenericAbCompare(container) {
   if (state.cmpMounted) return;
   const s = state.status || {};
-  if (!s.sylph_enabled && !s.sylph_compare_enabled) {
-    container.innerHTML = `<div class="ide-empty"><h2>Live A/B Comparator</h2><p>Start with <code>--sylph-url</code> and <code>--sylph-compare-url</code> to compare two live Sylph instances in lockstep.</p></div>`;
+  const cmpCfg = buildCompareSources(s);
+  const useMultiRegion = cmpCfg.hasMultiRegion;
+  if (!s.sylph_enabled && !s.sylph_compare_enabled && cmpCfg.sources.length === 0) {
+    container.innerHTML = `<div class="ide-empty"><h2>Live A/B Comparator</h2><p>Start with <code>--sylph-url</code> and <code>--sylph-compare-url</code> (or <code>--region-rom</code> for multi-region lockstep) to compare two live Sylph streams.</p></div>`;
     return;
   }
   state.cmpMounted = true;
   state.cmpInputTarget = "both";
+  const findSource = (key) => cmpCfg.sources.find((x) => x.key === key) || null;
+  const initialSrcA = useMultiRegion && cmpCfg.defaultA ? findSource(cmpCfg.defaultA) : null;
+  const initialSrcB = useMultiRegion && cmpCfg.defaultB ? findSource(cmpCfg.defaultB) : null;
+  const initialUrlA = initialSrcA
+    ? initialSrcA.embedUrl(false)
+    : (s.sylph_enabled ? "/embed/sylph-a/?view=play&embed=1" : "about:blank");
+  const initialUrlB = initialSrcB
+    ? initialSrcB.embedUrl(true)
+    : (s.sylph_compare_enabled ? "/embed/sylph-b/?view=play&embed=1&muted=1" : "about:blank");
   const defaultTarget = s.sylph_enabled ? "a" : "b";
   container.innerHTML = `
     <div class="ide-toolbar">
@@ -1459,6 +1596,22 @@ function mountGenericAbCompare(container) {
       <button type="button" id="ide-ab-sync" class="ide-btn">Sync A → B</button>
       <button type="button" id="ide-ab-sync-ba" class="ide-btn">Sync B → A</button>
       <button type="button" id="ide-ab-reload" class="ide-btn ide-btn-primary">Pack &amp; Hot-Reload B</button>
+    </div>
+    <div id="ide-ab-region-bar" class="ide-toolbar ide-ab-region-bar${useMultiRegion ? "" : " hidden"}">
+      <span class="ide-muted ide-ab-rom-label">Regions</span>
+      <select id="ide-ab-region-a" class="ide-select" aria-label="Compare region A"></select>
+      <select id="ide-ab-region-b" class="ide-select" aria-label="Compare region B"></select>
+      <select id="ide-ab-audio" class="ide-select" aria-label="Audio source">
+        <option value="a">Audio: A</option>
+        <option value="b">Audio: B</option>
+        <option value="mute">Audio: Mute</option>
+      </select>
+      <label class="ide-ab-check"><input id="ide-ab-lockstep" type="checkbox"> Lockstep</label>
+      <span id="ide-ab-lockstep-badge" class="ide-badge"></span>
+      <input id="ide-ab-pair-slot" class="ide-input ide-ab-pair-input" type="text" placeholder="pair_slot" aria-label="Paired checkpoint slot">
+      <button type="button" id="ide-ab-pair-save" class="ide-btn">Save Pair</button>
+      <button type="button" id="ide-ab-pair-load" class="ide-btn">Load Pair</button>
+      <button type="button" id="ide-ab-diff-btn" class="ide-btn">Diff Screen</button>
     </div>
     <div class="ide-toolbar ide-ab-rom-bar">
       <span class="ide-muted ide-ab-rom-label">ROM</span>
@@ -1481,8 +1634,8 @@ function mountGenericAbCompare(container) {
     </div>
     <div class="ide-ab-stage" tabindex="0">
       <div id="ide-ab-vp" class="ide-ab-viewport mode-wipe">
-        <div id="ide-ab-a" class="ide-ab-pane"><iframe id="ide-ab-fa" class="ide-ab-iframe" src="${s.sylph_enabled ? "/embed/sylph-a/?view=play&embed=1" : "about:blank"}" title="Sylph A"></iframe></div>
-        <div id="ide-ab-b" class="ide-ab-pane"><iframe id="ide-ab-fb" class="ide-ab-iframe" src="${s.sylph_compare_enabled ? "/embed/sylph-b/?view=play&embed=1&muted=1" : "about:blank"}" title="Sylph B"></iframe></div>
+        <div id="ide-ab-a" class="ide-ab-pane"><iframe id="ide-ab-fa" class="ide-ab-iframe" src="${esc(initialUrlA)}" title="Sylph A"></iframe></div>
+        <div id="ide-ab-b" class="ide-ab-pane"><iframe id="ide-ab-fb" class="ide-ab-iframe" src="${esc(initialUrlB)}" title="Sylph B"></iframe></div>
         <div id="ide-ab-handle" class="ide-ab-handle"></div>
       </div>
     </div>`;
@@ -1513,8 +1666,25 @@ function mountGenericAbCompare(container) {
   });
 
   const stage = container.querySelector(".ide-ab-stage");
-  const frameA = s.sylph_enabled ? container.querySelector("#ide-ab-fa") : null;
-  const frameB = s.sylph_compare_enabled ? container.querySelector("#ide-ab-fb") : null;
+  const hasFrameA = s.sylph_enabled || Boolean(initialSrcA);
+  const hasFrameB = s.sylph_compare_enabled || Boolean(initialSrcB);
+  const frameA = hasFrameA ? container.querySelector("#ide-ab-fa") : null;
+  const frameB = hasFrameB ? container.querySelector("#ide-ab-fb") : null;
+  let serverLockstepSupported = false;
+  let serverLockstepActive = false;
+  let selKeyA = cmpCfg.defaultA;
+  let selKeyB = cmpCfg.defaultB;
+  let audioMode = "a";
+  const areBothSharedRegions = () => {
+    const sa = findSource(selKeyA);
+    const sb = findSource(selKeyB);
+    return (
+      sa?.kind === "region" &&
+      sb?.kind === "region" &&
+      sa.sylphMode === "shared" &&
+      sb.sylphMode === "shared"
+    );
+  };
   const syncAbFrame = (target) => {
     const f = target === "b" ? frameB : frameA;
     try {
@@ -1526,6 +1696,10 @@ function mountGenericAbCompare(container) {
 
   const heldAbCodes = new Set();
   const broadcastAb = (msg) => {
+    if (serverLockstepActive && areBothSharedRegions() && state.cmpInputTarget === "both") {
+      if (frameA) postSylphMessage(frameA, msg);
+      return;
+    }
     if (frameA && (state.cmpInputTarget === "both" || state.cmpInputTarget === "a")) {
       postSylphMessage(frameA, msg);
     }
@@ -1597,6 +1771,143 @@ function mountGenericAbCompare(container) {
       romStatusEl.textContent = e.message;
     }
   };
+
+  if (useMultiRegion) {
+    const regAEl = container.querySelector("#ide-ab-region-a");
+    const regBEl = container.querySelector("#ide-ab-region-b");
+    const audioEl = container.querySelector("#ide-ab-audio");
+    const lockEl = container.querySelector("#ide-ab-lockstep");
+    const badgeEl = container.querySelector("#ide-ab-lockstep-badge");
+    const pairSlotEl = container.querySelector("#ide-ab-pair-slot");
+    const pairSaveBtn = container.querySelector("#ide-ab-pair-save");
+    const pairLoadBtn = container.querySelector("#ide-ab-pair-load");
+    const diffBtn = container.querySelector("#ide-ab-diff-btn");
+    const fillSelect = (sel, selected) => {
+      if (typeof sel.replaceChildren === "function") sel.replaceChildren();
+      for (const src of cmpCfg.sources) {
+        const opt = document.createElement("option");
+        opt.value = src.key;
+        opt.textContent = src.label;
+        sel.appendChild(opt);
+      }
+      sel.value = selected;
+    };
+    fillSelect(regAEl, selKeyA);
+    fillSelect(regBEl, selKeyB);
+    audioEl.value = audioMode;
+    badgeEl.textContent = "Checking…";
+
+    const applyRegionFrames = () => {
+      const sa = findSource(selKeyA);
+      const sb = findSource(selKeyB);
+      const fa = container.querySelector("#ide-ab-fa");
+      const fb = container.querySelector("#ide-ab-fb");
+      const muteA = audioMode !== "a";
+      const muteB = audioMode !== "b";
+      if (fa) fa.src = sa ? sa.embedUrl(muteA) : "about:blank";
+      if (fb) fb.src = sb ? sb.embedUrl(muteB) : "about:blank";
+    };
+    regAEl.addEventListener("change", () => {
+      selKeyA = regAEl.value;
+      applyRegionFrames();
+    });
+    regBEl.addEventListener("change", () => {
+      selKeyB = regBEl.value;
+      applyRegionFrames();
+    });
+    audioEl.addEventListener("change", () => {
+      audioMode = audioEl.value || "a";
+      applyRegionFrames();
+    });
+    lockEl.addEventListener("change", async () => {
+      const enabled = Boolean(lockEl.checked);
+      const sa = findSource(selKeyA);
+      const sb = findSource(selKeyB);
+      if (serverLockstepSupported && areBothSharedRegions()) {
+        try {
+          const r = await apiPost("/api/sylph/lockstep", {
+            enabled,
+            members: [sa.sylphRegion, sb.sylphRegion],
+            broadcast_input: enabled,
+          });
+          if (r?.supported === false) {
+            serverLockstepSupported = false;
+            serverLockstepActive = false;
+          } else {
+            serverLockstepActive = enabled;
+            if (enabled) applyInputTarget("both");
+            badgeEl.textContent = enabled ? "Server Lockstep" : "Off";
+            romStatusEl.textContent = enabled ? "Server lockstep enabled" : "Lockstep disabled";
+            return;
+          }
+        } catch (e) {
+          serverLockstepActive = false;
+          notify(e.message, "warn");
+        }
+      }
+      serverLockstepActive = false;
+      if (enabled) applyInputTarget("both");
+      badgeEl.textContent = enabled ? "Mirror" : "Off";
+      romStatusEl.textContent = enabled ? "Mirroring input to both frames" : "Lockstep disabled";
+    });
+    const runPair = async (op) => {
+      try {
+        const res = await saveOrLoadPair({
+          post: apiPost,
+          op,
+          slot: pairSlotEl.value,
+          sourceA: findSource(selKeyA),
+          sourceB: findSource(selKeyB),
+          serverSupported:
+            serverLockstepSupported && Boolean(s.safe_sylph_tools?.includes("sylph_lockstep")),
+        });
+        if (op === "load") {
+          syncAbFrame("a");
+          syncAbFrame("b");
+        }
+        const msg = `${op === "save" ? "Saved" : "Loaded"} pair "${res.slot}" (${res.mode})`;
+        romStatusEl.textContent = msg;
+        notify(msg, "ok");
+      } catch (e) {
+        romStatusEl.textContent = e.message;
+        notify(e.message, "danger");
+      }
+    };
+    pairSaveBtn.addEventListener("click", () => runPair("save"));
+    pairLoadBtn.addEventListener("click", () => runPair("load"));
+    diffBtn.addEventListener("click", async () => {
+      try {
+        if (!s.safe_sylph_tools?.includes("sylph_lockstep")) {
+          throw new Error("sylph_lockstep tool is not enabled");
+        }
+        const r = await apiPost("/api/sylph/tool", {
+          tool: "sylph_lockstep",
+          args: { op: "diff", mode: "screen" },
+        });
+        const text = formatLockstepDiff(r);
+        badgeEl.textContent = text;
+        romStatusEl.textContent = text;
+      } catch (e) {
+        romStatusEl.textContent = e.message;
+        notify(e.message, "danger");
+      }
+    });
+    apiGet("/api/sylph/lockstep")
+      .then((ls) => {
+        serverLockstepSupported = Boolean(ls && ls.supported !== false && ls.ok !== false);
+        if (serverLockstepSupported && ls.enabled) {
+          serverLockstepActive = true;
+          lockEl.checked = true;
+          badgeEl.textContent = "Server Lockstep";
+        } else {
+          badgeEl.textContent = serverLockstepSupported ? "Ready" : "Mirror";
+        }
+      })
+      .catch(() => {
+        serverLockstepSupported = false;
+        badgeEl.textContent = "Mirror";
+      });
+  }
 
   const syncAbSlotUi = () => {
     const needSlot = getAbRomMode() === "load_state";
@@ -1887,6 +2198,9 @@ function bindEvents() {
   );
   $("btn-hist-back").addEventListener("click", () => navigateHistory(-1));
   $("btn-hist-fwd").addEventListener("click", () => navigateHistory(1));
+  $("ide-region-select")?.addEventListener("change", (ev) => {
+    switchActiveRegion(ev.target.value);
+  });
   $('btn-quick-open').addEventListener('click', () => openQuickOpen());
   $('btn-commands').addEventListener('click', () => openQuickOpen('Commands', commands()));
   $('btn-split').addEventListener('click', chooseScript);

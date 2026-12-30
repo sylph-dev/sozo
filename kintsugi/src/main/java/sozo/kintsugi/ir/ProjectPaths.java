@@ -13,6 +13,7 @@ public final class ProjectPaths {
   public static final String PROVENANCE = "provenance.json";
   public static final String SYMBOLS = "symbols.json";
   public static final String RELOCATIONS = "relocations.json";
+  public static final String LOCALIZATION = "localization.json";
   public static final String RAW_PACK_DIR = ".kintsugi";
   public static final String RAW_PACK = ".kintsugi/raw.pack";
   public static final String OPAQUE_DIR = "opaque";

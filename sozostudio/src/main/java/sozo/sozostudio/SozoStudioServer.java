@@ -6,11 +6,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -74,7 +79,48 @@ public final class SozoStudioServer implements AutoCloseable {
       String sylphCompareUrl,
       String sylphPassword,
       String password,
-      String publicOrigin) {
+      String publicOrigin,
+      String primaryRegion,
+      Map<String, RegionBinding> regions) {
+
+    /** Backward-compatible 16-argument single-region configuration. */
+    public Config(
+        Path projectDir,
+        Path kintsugiDir,
+        Path mapsDir,
+        Path spritesDir,
+        Path modsDir,
+        Path buildDir,
+        Path namesPath,
+        Path baseRomPath,
+        String host,
+        int port,
+        String sylphUrl,
+        String gameId,
+        String sylphCompareUrl,
+        String sylphPassword,
+        String password,
+        String publicOrigin) {
+      this(
+          projectDir,
+          kintsugiDir,
+          mapsDir,
+          spritesDir,
+          modsDir,
+          buildDir,
+          namesPath,
+          baseRomPath,
+          host,
+          port,
+          sylphUrl,
+          gameId,
+          sylphCompareUrl,
+          sylphPassword,
+          password,
+          publicOrigin,
+          RegionBinding.DEFAULT_PRIMARY,
+          Map.of());
+    }
 
     /** Backward-compatible local configuration without incoming authentication. */
     public Config(
@@ -87,7 +133,17 @@ public final class SozoStudioServer implements AutoCloseable {
 
     @Override
     public String toString() {
-      return "Config[host=" + host + ", port=" + port + ", authentication=" + (password != null) + "]";
+      return "Config[host="
+          + host
+          + ", port="
+          + port
+          + ", authentication="
+          + (password != null)
+          + ", primaryRegion="
+          + primaryRegion
+          + ", regionCount="
+          + regionIds().size()
+          + "]";
     }
 
     /** Backward-compatible 11-argument constructor (auto game detection, no compare URL). */
@@ -155,9 +211,28 @@ public final class SozoStudioServer implements AutoCloseable {
           throw new IllegalArgumentException("Invalid Sylph password header");
         }
       }
+      primaryRegion =
+          (primaryRegion == null || primaryRegion.isBlank())
+              ? RegionBinding.DEFAULT_PRIMARY
+              : RegionBinding.validateId(primaryRegion.trim());
+      if (regions == null || regions.isEmpty()) {
+        regions = Map.of();
+      } else {
+        Map<String, RegionBinding> copy = new LinkedHashMap<>(regions.size());
+        for (Map.Entry<String, RegionBinding> entry : regions.entrySet()) {
+          String key = RegionBinding.validateId(entry.getKey());
+          RegionBinding binding = Objects.requireNonNull(entry.getValue(), "region binding");
+          if (!key.equals(binding.id())) {
+            throw new IllegalArgumentException(
+                "Region map key '" + key + "' does not match binding id '" + binding.id() + "'");
+          }
+          copy.put(key, binding);
+        }
+        regions = Collections.unmodifiableMap(copy);
+      }
     }
 
-    private static String normalizeHttpUrl(String raw, String field) {
+    static String normalizeHttpUrl(String raw, String field) {
       if (raw == null) {
         return null;
       }
@@ -190,58 +265,179 @@ public final class SozoStudioServer implements AutoCloseable {
           projectDir, null, null, null, null, null, null, null, DEFAULT_HOST, DEFAULT_PORT, null);
     }
 
+    /** Returns ordered region IDs with {@link #primaryRegion()} first and others sorted. */
+    public List<String> regionIds() {
+      if (regions.isEmpty()) {
+        return List.of(primaryRegion);
+      }
+      TreeSet<String> others = new TreeSet<>(regions.keySet());
+      others.remove(primaryRegion);
+      if (others.isEmpty()) {
+        return List.of(primaryRegion);
+      }
+      List<String> out = new ArrayList<>(1 + others.size());
+      out.add(primaryRegion);
+      out.addAll(others);
+      return Collections.unmodifiableList(out);
+    }
+
+    /**
+     * Returns the effective {@link RegionBinding} for {@code id}, or {@code null} if unknown. The
+     * primary region automatically reflects {@link #baseRomPath()}, {@link #sylphUrl()}, and {@link
+     * #projectDir()} when not overridden by an explicit primary entry.
+     */
+    public RegionBinding regionBinding(String id) {
+      if (id == null || id.isEmpty()) {
+        return null;
+      }
+      if (primaryRegion.equals(id)) {
+        RegionBinding explicit = regions.get(primaryRegion);
+        Path rom = baseRomPath != null ? baseRomPath : (explicit != null ? explicit.romPath() : null);
+        String url =
+            (explicit != null && explicit.sylphUrl() != null) ? explicit.sylphUrl() : sylphUrl;
+        String sylphReg = explicit != null ? explicit.sylphRegion() : primaryRegion;
+        Path proj =
+            (explicit != null && explicit.projectDir() != null)
+                ? explicit.projectDir()
+                : projectDir;
+        return new RegionBinding(primaryRegion, rom, url, sylphReg, proj);
+      }
+      return regions.get(id);
+    }
+
+    /** Returns the effective local ROM path for {@code id}, or {@code null} if unbound. */
+    public Path regionRomPath(String id) {
+      RegionBinding binding = regionBinding(id);
+      return binding != null ? binding.romPath() : null;
+    }
+
+    /** Returns {@code true} when more than one region is bound in this configuration. */
+    public boolean hasMultipleRegions() {
+      return regionIds().size() > 1;
+    }
+
+    /** Returns {@code true} if {@code id} has an explicit dedicated Sylph server URL. */
+    public boolean hasDedicatedSylph(String id) {
+      if (id == null || id.isEmpty()) {
+        return false;
+      }
+      RegionBinding raw = regions.get(id);
+      return raw != null && raw.sylphUrl() != null;
+    }
+
+    /** Returns {@code true} if any region binding specifies a dedicated Sylph server URL. */
+    public boolean hasAnyRegionSylphUrl() {
+      for (RegionBinding binding : regions.values()) {
+        if (binding.sylphUrl() != null) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /** Returns the Sylph base URL for {@code id} (dedicated or shared), or {@code null}. */
+    public String effectiveSylphUrl(String id) {
+      if (hasDedicatedSylph(id)) {
+        return regions.get(id).sylphUrl();
+      }
+      return regionBinding(id) != null ? sylphUrl : null;
+    }
+
+    /** Returns the Sylph region ID for {@code id}, or {@code null} if {@code id} is unknown. */
+    public String effectiveSylphRegion(String id) {
+      RegionBinding binding = regionBinding(id);
+      return binding != null ? binding.sylphRegion() : null;
+    }
+
     public Config withPassword(String newPassword) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir, namesPath, baseRomPath,
-          host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, newPassword, publicOrigin);
+          host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, newPassword, publicOrigin,
+          primaryRegion, regions);
     }
 
     public Config withPort(int newPort) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, newPort, sylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
+          namesPath, baseRomPath, host, newPort, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, regions);
     }
 
     public Config withSylphUrl(String newSylphUrl) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, newSylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
+          namesPath, baseRomPath, host, port, newSylphUrl, gameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, regions);
     }
 
     public Config withSylphCompareUrl(String newCompareUrl) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, sylphUrl, gameId, newCompareUrl, sylphPassword, password, publicOrigin);
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, newCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, regions);
     }
 
     public Config withSylphPassword(String newPassword) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, newPassword, password, publicOrigin);
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, newPassword,
+          password, publicOrigin, primaryRegion, regions);
     }
 
     public Config withGameId(String newGameId) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, sylphUrl, newGameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
+          namesPath, baseRomPath, host, port, sylphUrl, newGameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, regions);
     }
 
     public Config withNamesPath(Path newNamesPath) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          newNamesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
+          newNamesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, regions);
     }
 
     public Config withBaseRomPath(Path newBaseRomPath) {
+      Map<String, RegionBinding> updatedRegions = regions;
+      RegionBinding explicitPrimary = regions.get(primaryRegion);
+      if (explicitPrimary != null) {
+        Map<String, RegionBinding> copy = new LinkedHashMap<>(regions);
+        copy.put(
+            primaryRegion,
+            new RegionBinding(
+                explicitPrimary.id(),
+                newBaseRomPath,
+                explicitPrimary.sylphUrl(),
+                explicitPrimary.sylphRegion(),
+                explicitPrimary.projectDir()));
+        updatedRegions = copy;
+      }
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, newBaseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
+          namesPath, newBaseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, updatedRegions);
     }
 
     public Config withKintsugiDir(Path newKintsugiDir) {
       return new Config(
           projectDir, newKintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
-          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, password, publicOrigin);
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, regions);
+    }
+
+    public Config withPrimaryRegion(String newPrimaryRegion) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, newPrimaryRegion, regions);
+    }
+
+    public Config withRegions(Map<String, RegionBinding> newRegions) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, newRegions);
     }
   }
 
@@ -332,6 +528,10 @@ public final class SozoStudioServer implements AutoCloseable {
       }
       if (rawPath != null && (rawPath.equals("/embed/sylph-b") || rawPath.startsWith("/embed/sylph-b/"))) {
         api.handleSylphEmbed(exchange, true);
+        return;
+      }
+      if (rawPath != null && rawPath.startsWith("/embed/sylph-region/")) {
+        api.handleSylphRegionEmbed(exchange, rawPath);
         return;
       }
       if (rawPath != null && rawPath.startsWith("/classic/plugin/")) {

@@ -16,6 +16,8 @@ roms/
 **/.gradle/
 .cache/
 .gradle/
+.sozo/
+**/.sozo/
 .idea/
 *.iml
 .DS_Store

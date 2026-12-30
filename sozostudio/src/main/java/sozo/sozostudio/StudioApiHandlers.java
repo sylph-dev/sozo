@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -17,6 +18,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -26,14 +28,18 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import sozo.kintsugi.bps.BpsCodec;
 import sozo.kintsugi.bps.BpsException;
 import sozo.kintsugi.ips.IpsCodec;
 import sozo.kintsugi.ips.IpsException;
+import sozo.kintsugi.ir.Hashes;
 import sozo.kintsugi.json.JsonArray;
+import sozo.kintsugi.json.JsonBool;
 import sozo.kintsugi.json.JsonCanonical;
 import sozo.kintsugi.json.JsonException;
+import sozo.kintsugi.json.JsonInt;
 import sozo.kintsugi.json.JsonNull;
 import sozo.kintsugi.json.JsonObject;
 import sozo.kintsugi.json.JsonParser;
@@ -43,6 +49,14 @@ import sozo.plugin.api.RomHeaderUtils;
 import sozo.sozostudio.CorePaletteStore.PaletteData;
 import sozo.sozostudio.CorePaletteStore.PaletteSummary;
 import sozo.sozostudio.CoreStudioHost.PluginSnapshot;
+import sozo.sozostudio.CrossRegionResolver.ByteDiff;
+import sozo.sozostudio.CrossRegionResolver.DiffResult;
+import sozo.sozostudio.CrossRegionResolver.MissingRegionDataException;
+import sozo.sozostudio.CrossRegionResolver.RegionStatus;
+import sozo.sozostudio.CrossRegionResolver.ResolvedImport;
+import sozo.sozostudio.LocalizationStore.Document;
+import sozo.sozostudio.LocalizationStore.ImportEntry;
+import sozo.sozostudio.LocalizationStore.RegionMeta;
 import sozo.sozostudio.plugin.SozoStudioPlugin;
 import sozo.sozostudio.plugin.SozoStudioPlugin.PaletteTarget;
 import sozo.sozostudio.plugin.SozoStudioPlugin.StudioTabSpec;
@@ -102,7 +116,42 @@ public final class StudioApiHandlers {
                   "sylph_mode",
                   "sylph_poke",
                   "sylph_mem",
-                  "sylph_reload_rom")));
+                  "sylph_reload_rom",
+                  "sylph_lockstep")));
+
+  private static final int MAX_REGION_JSON_BYTES = 1 << 20;
+  private static final int MAX_LOCKSTEP_JSON_BYTES = 64 * 1024;
+  private static final Set<String> SAFE_LOCKSTEP_OPS =
+      Set.of(
+          "status",
+          "regions",
+          "configure",
+          "step",
+          "save_pair",
+          "load_pair",
+          "list_pairs",
+          "delete_pair",
+          "diff");
+  private static final Set<String> SAFE_LOCKSTEP_DIFF_MODES =
+      Set.of("screen", "wram", "rom", "symbols");
+  private static final Set<String> LOCKSTEP_POST_KEYS =
+      Set.of("enabled", "members", "offsets", "broadcast_input");
+  private static final Set<String> PUT_REGION_KEYS =
+      Set.of("label", "role", "expected_sha256", "size_bytes", "mapper", "notes", "capture_sha256");
+  private static final Set<String> RESOLVE_IMPORTS_KEYS = Set.of("ids");
+  private static final Set<String> SAFE_REGION_GET_PATHS =
+      Set.of(
+          "/api/status",
+          "/frame.png",
+          "/api/inspect",
+          "/api/panels",
+          "/api/plugins/logs",
+          "/api/play/control",
+          "/api/play/input");
+  private static final Set<String> SAFE_REGION_POST_PATHS =
+      Set.of("/api/cancel", "/api/panels", "/api/play/control", "/api/play/input");
+  private static final Set<String> SAFE_REGION_STREAM_PATHS =
+      Set.of("/events", "/api/play/stream");
 
   private static final Set<String> SAFE_SYLPH_STATE_OPS =
       Set.of("list", "save", "load", "delete", "info");
@@ -132,6 +181,8 @@ public final class StudioApiHandlers {
 
   private final CoreStudioHost host;
   private final CoreIdeResourceProvider ideFallback;
+  private final Map<String, CoreIdeResourceProvider> regionIdeProviders = new ConcurrentHashMap<>();
+  private final Map<String, CorePaletteStore> regionPaletteStores = new ConcurrentHashMap<>();
   private final ResearchApi research;
   private final ReplayApi replays;
   private final String sylphBaseUrl;
@@ -142,16 +193,37 @@ public final class StudioApiHandlers {
   private final StudioAuth auth;
   private volatile Path lastPackedRom;
 
+  private record SylphTarget(String baseUrl, String sylphRegion, boolean dedicated) {
+    String sharedRegion() {
+      return dedicated ? null : sylphRegion;
+    }
+  }
+
   StudioApiHandlers(CoreStudioHost host, StudioAuth auth) {
     this.auth = auth;
     this.host = Objects.requireNonNull(host, "host");
     this.ideFallback = new CoreIdeResourceProvider(host.config());
-    this.research = new ResearchApi(host.config(), this::callResearchTool);
+    ResearchTools researchTools =
+        new ResearchTools() {
+          @Override
+          public JsonObject call(String tool, JsonObject args) throws IOException {
+            return callResearchTool(null, tool, args);
+          }
+
+          @Override
+          public JsonObject call(String regionId, String tool, JsonObject args)
+              throws IOException {
+            return callResearchTool(regionId, tool, args);
+          }
+        };
+    this.research = new ResearchApi(host.config(), researchTools, host.crossRegionResolver());
     this.replays = new ReplayApi(host.config());
     this.sylphBaseUrl = normalizeBaseUrl(host.config().sylphUrl());
     this.sylphCompareBaseUrl = normalizeBaseUrl(host.config().sylphCompareUrl());
     this.sylphPassword = host.config().sylphPassword();
-    if (this.sylphBaseUrl != null || this.sylphCompareBaseUrl != null) {
+    if (this.sylphBaseUrl != null
+        || this.sylphCompareBaseUrl != null
+        || host.config().hasAnyRegionSylphUrl()) {
       this.httpClient = HttpClient.newBuilder().connectTimeout(SYLPH_CONNECT_TIMEOUT).build();
     } else {
       this.httpClient = null;
@@ -196,6 +268,10 @@ public final class StudioApiHandlers {
       sendError(exchange, 400, e.getMessage());
     } catch (IllegalArgumentException | JsonException e) {
       sendError(exchange, 400, e.getMessage());
+    } catch (SecurityException e) {
+      sendError(exchange, 403, e.getMessage() != null ? e.getMessage() : "Forbidden");
+    } catch (MissingRegionDataException e) {
+      sendError(exchange, 404, e.getMessage());
     } catch (IOException e) {
       sendError(exchange, 500, e.getMessage() != null ? e.getMessage() : "I/O error");
     } catch (RuntimeException e) {
@@ -216,10 +292,20 @@ public final class StudioApiHandlers {
         return;
       }
       case "ide" -> {
-        if (host.session().handleApi(exchange, method, rawPath, segs)) {
+        String region = parseOptionalRegionQuery(exchange);
+        if ((region == null || host.session().supportsRegionIde())
+            && host.session().handleApi(exchange, method, rawPath, segs)) {
           return;
         }
-        handleIdeFallback(exchange, method, rawPath, segs);
+        handleIdeFallback(exchange, method, rawPath, segs, region);
+        return;
+      }
+      case "regions" -> {
+        handleRegions(exchange, method, rawPath, segs);
+        return;
+      }
+      case "sylph-region" -> {
+        handleSylphRegionProxy(exchange, method, rawPath, segs);
         return;
       }
       case "status" -> {
@@ -237,18 +323,23 @@ public final class StudioApiHandlers {
         }
       }
       case "palettes" -> {
+        String region = parseOptionalRegionQuery(exchange);
         if (segs.length == 2) {
           requireMethod(exchange, method, "GET");
-          handleListPalettes(exchange);
+          handleListPalettes(exchange, region);
           return;
         }
         String palId = decodeSegment(segs[2]);
         if (segs.length == 3) {
           if ("GET".equals(method)) {
-            handleGetPalette(exchange, palId);
+            handleGetPalette(exchange, palId, region);
             return;
           }
           if ("POST".equals(method)) {
+            if (region != null) {
+              sendError(exchange, 403, "Secondary region palettes are read-only: " + region);
+              return;
+            }
             handleSavePalette(exchange, palId);
             return;
           }
@@ -258,7 +349,7 @@ public final class StudioApiHandlers {
         }
         if (segs.length == 4 && "poke".equals(segs[3])) {
           requireMethod(exchange, method, "POST");
-          handlePokePalette(exchange, palId);
+          handlePokePalette(exchange, palId, region);
           return;
         }
       }
@@ -293,6 +384,20 @@ public final class StudioApiHandlers {
         if (segs.length == 3 && "sync-state".equals(segs[2])) {
           requireMethod(exchange, method, "POST");
           handleSylphSyncState(exchange);
+          return;
+        }
+        if (segs.length == 3 && "regions".equals(segs[2])) {
+          requireMethod(exchange, method, "GET");
+          handleSylphRegions(exchange);
+          return;
+        }
+        if (segs.length == 3 && "lockstep".equals(segs[2])) {
+          if (!"GET".equals(method) && !"POST".equals(method)) {
+            exchange.getResponseHeaders().set("Allow", "GET, POST");
+            sendError(exchange, 405, "Method not allowed: " + method);
+            return;
+          }
+          handleSylphLockstep(exchange, method);
           return;
         }
         if (segs.length == 4 && "rom".equals(segs[2]) && "swap".equals(segs[3])) {
@@ -337,10 +442,31 @@ public final class StudioApiHandlers {
   // ------------------------------------------------------------------ IDE fallback
 
   private void handleIdeFallback(
-      HttpExchange exchange, String method, String rawPath, String[] segs) throws IOException {
+      HttpExchange exchange, String method, String rawPath, String[] segs, String region)
+      throws IOException {
+    CoreIdeResourceProvider provider = ideFallback;
+    if (region != null) {
+      RegionBinding binding = host.config().regionBinding(region);
+      if (binding == null && !host.crossRegionResolver().hasRegion(region)) {
+        sendError(exchange, 404, "Unknown region: " + region);
+        return;
+      }
+      if (binding == null || binding.projectDir() == null || !Files.isDirectory(binding.projectDir())) {
+        sendError(
+            exchange, 404, "Region '" + region + "' has no bound lifted project directory");
+        return;
+      }
+      if ("POST".equals(method)) {
+        sendError(exchange, 403, "Secondary region resources are read-only: " + region);
+        return;
+      }
+      Path projDir = binding.projectDir();
+      provider =
+          regionIdeProviders.computeIfAbsent(region, ignored -> CoreIdeResourceProvider.forRegion(projDir));
+    }
     if (segs.length == 3 && "resources".equals(segs[2])) {
       requireMethod(exchange, method, "GET");
-      sendJson(exchange, 200, ideFallback.listResources());
+      sendJson(exchange, 200, provider.listResources());
       return;
     }
     if (segs.length == 3 && "resource".equals(segs[2])) {
@@ -350,7 +476,7 @@ public final class StudioApiHandlers {
           sendError(exchange, 400, "Missing required query parameter: id");
           return;
         }
-        JsonObject detail = ideFallback.getResource(id);
+        JsonObject detail = provider.getResource(id);
         if (detail == null) {
           sendError(exchange, 404, "Resource not found: " + id);
           return;
@@ -363,7 +489,7 @@ public final class StudioApiHandlers {
         String id = body.getOptionalString("id");
         String text = body.getOptionalString("text");
         String revision = body.getOptionalString("revision");
-        CoreIdeResourceProvider.SaveResult res = ideFallback.saveResource(id, text, revision);
+        CoreIdeResourceProvider.SaveResult res = provider.saveResource(id, text, revision);
         if (!res.ok()) {
           JsonObject.Builder err =
               JsonObject.builder()
@@ -390,7 +516,7 @@ public final class StudioApiHandlers {
         sendError(exchange, 400, "Missing required query parameter: id");
         return;
       }
-      byte[] png = ideFallback.loadMapPreview(id);
+      byte[] png = provider.loadMapPreview(id);
       if (png == null) {
         sendError(exchange, 404, "No map preview available for: " + id);
         return;
@@ -413,6 +539,19 @@ public final class StudioApiHandlers {
     PluginSnapshot plugin = host.gamePlugin();
     SozoStudioPlugin studioPlugin = host.studioPlugin();
 
+    List<RegionStatus> regionStatuses;
+    String regionsError = null;
+    try {
+      regionStatuses = host.crossRegionResolver().listRegions();
+    } catch (IOException e) {
+      regionsError = "localization.json could not be parsed";
+      regionStatuses = host.crossRegionResolver().listRegions(true);
+    }
+    JsonArray.Builder regionsArr = JsonArray.builder();
+    for (RegionStatus rs : regionStatuses) {
+      regionsArr.add(encodeRegionStatus(rs));
+    }
+
     JsonObject.Builder b =
         JsonObject.builder()
             .put("build_dir", cfg.buildDir().toAbsolutePath().normalize().toString())
@@ -420,12 +559,15 @@ public final class StudioApiHandlers {
             .put("kintsugi_dir", cfg.kintsugiDir().toAbsolutePath().normalize().toString())
             .put("maps_dir", cfg.mapsDir().toAbsolutePath().normalize().toString())
             .put("mods_dir", cfg.modsDir().toAbsolutePath().normalize().toString())
+            .put("multi_region", regionStatuses.size() > 1)
             .put("ok", true)
             .put("pack_reload_enabled", host.session().supportsPackRom() && (sylphBaseUrl != null || sylphCompareBaseUrl != null))
             .put("plugin_capabilities", JsonArray.ofStrings(plugin.enabledCapabilities()))
             .put("plugin_display_name", plugin.displayName())
             .put("plugin_id", plugin.id())
+            .put("primary_region", cfg.primaryRegion())
             .put("project_dir", cfg.projectDir().toAbsolutePath().normalize().toString())
+            .put("regions", regionsArr.build())
             .put("safe_sylph_tools", JsonArray.ofStrings(SAFE_SYLPH_TOOLS))
             .put("sprites_dir", cfg.spritesDir().toAbsolutePath().normalize().toString())
             .put("studio_plugin", encodeStudioPlugin(studioPlugin))
@@ -435,6 +577,9 @@ public final class StudioApiHandlers {
             .put("sylph_password_configured", sylphPassword != null)
             .put("sylph_url", nullableString(sylphBaseUrl))
             .put("version", SozoStudioServer.VERSION);
+    if (regionsError != null) {
+      b.put("regions_error", regionsError);
+    }
 
     host.session().enrichStatus(b);
     sendJson(exchange, 200, b.build());
@@ -555,8 +700,25 @@ public final class StudioApiHandlers {
 
   // ------------------------------------------------------------------ palettes
 
-  private void handleListPalettes(HttpExchange exchange) throws IOException {
-    List<PaletteSummary> list = host.paletteStore().listPalettes();
+  private CorePaletteStore resolvePaletteStore(String region) throws IOException {
+    if (region == null) {
+      return host.paletteStore();
+    }
+    RegionBinding binding = host.config().regionBinding(region);
+    if (binding == null && !host.crossRegionResolver().hasRegion(region)) {
+      throw new MissingRegionDataException("Unknown region: " + region);
+    }
+    if (binding == null || binding.projectDir() == null || !Files.isDirectory(binding.projectDir())) {
+      throw new MissingRegionDataException(
+          "Region '" + region + "' has no bound lifted project directory");
+    }
+    Path kintsugi = binding.projectDir().resolve("ir/kintsugi");
+    return regionPaletteStores.computeIfAbsent(
+        region, ignored -> new CorePaletteStore(kintsugi, host.studioPlugin()));
+  }
+
+  private void handleListPalettes(HttpExchange exchange, String region) throws IOException {
+    List<PaletteSummary> list = resolvePaletteStore(region).listPalettes();
     JsonArray.Builder arr = JsonArray.builder();
     for (PaletteSummary p : list) {
       arr.add(
@@ -578,8 +740,9 @@ public final class StudioApiHandlers {
         JsonObject.builder().put("count", list.size()).put("palettes", arr.build()).build());
   }
 
-  private void handleGetPalette(HttpExchange exchange, String palId) throws IOException {
-    PaletteData data = host.paletteStore().loadPalette(palId);
+  private void handleGetPalette(HttpExchange exchange, String palId, String region)
+      throws IOException {
+    PaletteData data = resolvePaletteStore(region).loadPalette(palId);
     if (data == null) {
       sendError(exchange, 404, "Palette not found: " + palId);
       return;
@@ -602,15 +765,36 @@ public final class StudioApiHandlers {
     sendJson(exchange, 200, encodePaletteData(saved));
   }
 
-  private void handlePokePalette(HttpExchange exchange, String palId) throws IOException {
+  private void handlePokePalette(HttpExchange exchange, String palId, String queryRegion)
+      throws IOException {
     JsonObject body = parseOptionalJsonBody(exchange);
-    String targetSel = body != null ? body.getOptionalString("target") : null;
-    String baseUrl = resolveTargetSylphUrl(targetSel);
+    String bodyRegion = body != null ? body.getOptionalString("region") : null;
+    String region =
+        (bodyRegion != null && !bodyRegion.isBlank())
+            ? RegionBinding.validateId(bodyRegion.trim())
+            : queryRegion;
+    if (host.config().primaryRegion().equals(region)) {
+      region = null;
+    }
+    String baseUrl;
+    String sharedSylphRegion = null;
+    if (region != null) {
+      SylphTarget target = resolveSylphTargetForRegion(region);
+      if (target == null) {
+        sendError(exchange, 404, "Unknown region: " + region);
+        return;
+      }
+      baseUrl = target.baseUrl();
+      sharedSylphRegion = target.sharedRegion();
+    } else {
+      String targetSel = body != null ? body.getOptionalString("target") : null;
+      baseUrl = resolveTargetSylphUrl(targetSel);
+    }
     if (baseUrl == null || httpClient == null) {
       sendError(exchange, 503, "Target Sylph Web server is not configured");
       return;
     }
-    PaletteData diskData = host.paletteStore().loadPalette(palId);
+    PaletteData diskData = resolvePaletteStore(queryRegion).loadPalette(palId);
     if (diskData == null && (body == null || body.getOptionalArray("rows") == null)) {
       sendError(exchange, 404, "Palette not found: " + palId);
       return;
@@ -643,7 +827,7 @@ public final class StudioApiHandlers {
       }
     }
     int byteAddr = (startColor & 0xFF) * 2;
-    JsonObject toolReq =
+    JsonObject.Builder toolReqBuilder =
         JsonObject.builder()
             .put("tool", "sylph_poke")
             .put(
@@ -653,10 +837,14 @@ public final class StudioApiHandlers {
                     .put("hex", hexBytes.toString())
                     .put("op", "write")
                     .put("space", "cgram")
-                    .build())
-            .build();
+                    .build());
+    String toolPath = "/api/tool";
+    if (sharedSylphRegion != null) {
+      toolReqBuilder.put("region", sharedSylphRegion);
+      toolPath = appendQueryParam(toolPath, null, "region", sharedSylphRegion);
+    }
     HttpResponse<byte[]> resp =
-        sendSylphPost(baseUrl, "/api/tool", JsonCanonical.formatCompactBytes(toolReq));
+        sendSylphPost(baseUrl, toolPath, JsonCanonical.formatCompactBytes(toolReqBuilder.build()));
     sendJson(
         exchange,
         resp.statusCode(),
@@ -782,6 +970,12 @@ public final class StudioApiHandlers {
   }
 
   private void handleSylphRomSwap(HttpExchange exchange, String targetBaseUrl) throws IOException {
+    handleSylphRomSwap(exchange, targetBaseUrl, null, host.config().baseRomPath());
+  }
+
+  private void handleSylphRomSwap(
+      HttpExchange exchange, String targetBaseUrl, String forcedSylphRegion, Path regionBaseRom)
+      throws IOException {
     if (targetBaseUrl == null || httpClient == null) {
       sendError(exchange, 503, "Sylph Web proxy is disabled for this target");
       return;
@@ -790,11 +984,11 @@ public final class StudioApiHandlers {
     String mediaType =
         rawCt == null ? "" : rawCt.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
     if ("application/json".equals(mediaType)) {
-      handleSylphRomSwapJson(exchange, targetBaseUrl);
+      handleSylphRomSwapJson(exchange, targetBaseUrl, forcedSylphRegion, regionBaseRom);
       return;
     }
     if ("application/octet-stream".equals(mediaType)) {
-      handleSylphRomSwapBinary(exchange, targetBaseUrl);
+      handleSylphRomSwapBinary(exchange, targetBaseUrl, forcedSylphRegion, regionBaseRom);
       return;
     }
     sendError(
@@ -803,7 +997,8 @@ public final class StudioApiHandlers {
         "Unsupported Content-Type: expected application/json or application/octet-stream");
   }
 
-  private void handleSylphRomSwapJson(HttpExchange exchange, String targetBaseUrl)
+  private void handleSylphRomSwapJson(
+      HttpExchange exchange, String targetBaseUrl, String forcedSylphRegion, Path regionBaseRom)
       throws IOException {
     JsonObject body = parseOptionalJsonBody(exchange);
     if (body == null) {
@@ -826,7 +1021,7 @@ public final class StudioApiHandlers {
 
     Path resolvedPath = null;
     if ("base".equals(source)) {
-      Path baseRom = host.config().baseRomPath();
+      Path baseRom = regionBaseRom;
       if (baseRom == null || !Files.isRegularFile(baseRom)) {
         throw new BadRequestException("Base ROM path is not configured or does not exist");
       }
@@ -853,9 +1048,13 @@ public final class StudioApiHandlers {
       fwd.put("slot", slot);
     }
 
+    String swapPath =
+        forcedSylphRegion != null
+            ? appendQueryParam("/api/rom/swap", null, "region", forcedSylphRegion)
+            : "/api/rom/swap";
     try {
       HttpResponse<byte[]> resp =
-          sendSylphPost(targetBaseUrl, "/api/rom/swap", JsonCanonical.formatCompactBytes(fwd.build()));
+          sendSylphPost(targetBaseUrl, swapPath, JsonCanonical.formatCompactBytes(fwd.build()));
       String ct =
           resp.headers().firstValue("Content-Type").orElse("application/json; charset=utf-8");
       sendBytes(exchange, resp.statusCode(), ct, resp.body());
@@ -865,7 +1064,8 @@ public final class StudioApiHandlers {
     }
   }
 
-  private void handleSylphRomSwapBinary(HttpExchange exchange, String targetBaseUrl)
+  private void handleSylphRomSwapBinary(
+      HttpExchange exchange, String targetBaseUrl, String forcedSylphRegion, Path regionBaseRom)
       throws IOException {
     String romName = sanitizeRomUploadName(exchange.getRequestHeaders().getFirst("X-Sylph-Rom-Name"));
     boolean isBps = romName.endsWith(".bps");
@@ -889,7 +1089,7 @@ public final class StudioApiHandlers {
     byte[] rawRom;
     String forwardedName;
     if (isPatch) {
-      Path baseRom = host.config().baseRomPath();
+      Path baseRom = regionBaseRom;
       if (baseRom == null || !Files.isRegularFile(baseRom)) {
         throw new BadRequestException("Patch swap requires a configured base ROM (--base-rom)");
       }
@@ -924,8 +1124,12 @@ public final class StudioApiHandlers {
       forwardedName = romName;
     }
 
+    String swapBinPath =
+        forcedSylphRegion != null
+            ? appendQueryParam("/api/rom/swap", null, "region", forcedSylphRegion)
+            : "/api/rom/swap";
     HttpRequest.Builder rb =
-        HttpRequest.newBuilder(URI.create(targetBaseUrl + "/api/rom/swap"))
+        HttpRequest.newBuilder(URI.create(targetBaseUrl + swapBinPath))
             .timeout(SYLPH_REQUEST_TIMEOUT)
             .header("Content-Type", "application/octet-stream")
             .header("X-Sylph-Rom-Name", forwardedName)
@@ -1275,22 +1479,50 @@ public final class StudioApiHandlers {
     }
   }
 
-  private JsonObject callResearchTool(String tool, JsonObject args) throws IOException {
-    if (sylphBaseUrl == null) {
-      throw new IOException("Sylph Web is not configured");
+  private JsonObject callResearchTool(String regionId, String tool, JsonObject args)
+      throws IOException {
+    String baseUrl;
+    String sharedRegion = null;
+    if (regionId != null) {
+      SylphTarget target = resolveSylphTargetForRegion(regionId);
+      if (target == null) {
+        throw new IOException("Unknown region: " + regionId);
+      }
+      baseUrl = target.baseUrl();
+      sharedRegion = target.sharedRegion();
+      if (baseUrl == null || httpClient == null) {
+        throw new IOException("Sylph Web is not configured for region: " + regionId);
+      }
+    } else if (host.config().hasDedicatedSylph(host.config().primaryRegion())) {
+      baseUrl = host.config().effectiveSylphUrl(host.config().primaryRegion());
+    } else {
+      baseUrl = sylphBaseUrl;
+      if (baseUrl == null || httpClient == null) {
+        throw new IOException("Sylph Web is not configured");
+      }
     }
-    JsonObject request = JsonObject.builder().put("tool", tool).put("args", args).build();
+    JsonObject.Builder reqBuilder = JsonObject.builder().put("tool", tool).put("args", args);
+    String path = "/api/tool";
+    if (sharedRegion != null) {
+      reqBuilder.put("region", sharedRegion);
+      path = appendQueryParam(path, null, "region", sharedRegion);
+    }
     HttpResponse<byte[]> response =
-        sendSylphPost(sylphBaseUrl, "/api/tool", JsonCanonical.formatCompactBytes(request));
+        sendSylphPost(baseUrl, path, JsonCanonical.formatCompactBytes(reqBuilder.build()));
     return ResearchApi.result(response.statusCode(), response.body());
   }
 
   private void handleSylphTool(HttpExchange exchange, String targetBaseUrl) throws IOException {
+    handleSylphTool(exchange, targetBaseUrl, null);
+  }
+
+  private void handleSylphTool(
+      HttpExchange exchange, String targetBaseUrl, String forcedSylphRegion) throws IOException {
     if (targetBaseUrl == null || httpClient == null) {
       sendError(exchange, 503, "Sylph Web proxy is disabled for this target");
       return;
     }
-    byte[] rawBody = readBodyBytes(exchange);
+    byte[] rawBody = readBodyBytesBounded(exchange, MAX_BODY_BYTES);
     if (rawBody.length == 0) {
       sendError(exchange, 400, "Empty request body");
       return;
@@ -1310,8 +1542,26 @@ public final class StudioApiHandlers {
       sendError(exchange, 403, safetyErr);
       return;
     }
+    byte[] forwardBody = rawBody;
+    String upstreamPath = "/api/tool";
+    if (forcedSylphRegion != null) {
+      JsonObject parsed;
+      try {
+        parsed = JsonParser.parseObject(rawBody);
+      } catch (JsonException e) {
+        sendError(exchange, 400, "Request body must be a valid JSON object");
+        return;
+      }
+      JsonObject rewritten =
+          JsonObject.builder()
+              .putAll(parsed)
+              .putOrReplace("region", new JsonString(forcedSylphRegion))
+              .build();
+      forwardBody = JsonCanonical.formatCompactBytes(rewritten);
+      upstreamPath = appendQueryParam("/api/tool", null, "region", forcedSylphRegion);
+    }
     try {
-      HttpResponse<byte[]> resp = sendSylphPost(targetBaseUrl, "/api/tool", rawBody);
+      HttpResponse<byte[]> resp = sendSylphPost(targetBaseUrl, upstreamPath, forwardBody);
       String ct = resp.headers().firstValue("Content-Type").orElse("application/json; charset=utf-8");
       sendBytes(exchange, resp.statusCode(), ct, resp.body());
     } catch (IOException e) {
@@ -1325,7 +1575,10 @@ public final class StudioApiHandlers {
    * sylph_reload_rom} allows ONLY ROMs inside {@code buildDir} or matching {@code baseRomPath}.
    */
   private String validateSylphToolArgs(String tool, String bodyText) {
-    if (!"sylph_state".equals(tool) && !"sylph_reload_rom".equals(tool) && !"sylph_sim".equals(tool)) {
+    if (!"sylph_state".equals(tool)
+        && !"sylph_reload_rom".equals(tool)
+        && !"sylph_sim".equals(tool)
+        && !"sylph_lockstep".equals(tool)) {
       return null;
     }
     JsonObject root;
@@ -1337,6 +1590,9 @@ public final class StudioApiHandlers {
     JsonObject args = root.getOptionalObject("args");
     if (args == null) {
       args = root.getOptionalObject("arguments");
+    }
+    if ("sylph_lockstep".equals(tool)) {
+      return validateLockstepArgs(args);
     }
     if ("sylph_sim".equals(tool)) {
       if (args == null) {
@@ -1459,9 +1715,74 @@ public final class StudioApiHandlers {
     if (subPath.isEmpty()) {
       subPath = "/";
     }
+    proxySylphEmbed(exchange, targetBaseUrl, mountPrefix, subPath, null);
+  }
+
+  void handleSylphRegionEmbed(HttpExchange exchange, String rawPath) throws IOException {
+    String prefix = "/embed/sylph-region/";
+    String rest = rawPath.substring(prefix.length());
+    if (rest.isEmpty()) {
+      sendError(exchange, 404, "Missing region ID");
+      return;
+    }
+    int slash = rest.indexOf('/');
+    String rawId = slash < 0 ? rest : rest.substring(0, slash);
+    String subPath = slash < 0 ? "/" : rest.substring(slash);
+    String regionId;
+    try {
+      regionId = RegionBinding.validateId(decodeSegment(rawId));
+    } catch (IllegalArgumentException e) {
+      sendError(exchange, 400, e.getMessage());
+      return;
+    }
+    if (!isSafeUpstreamSubPath(subPath)) {
+      sendError(exchange, 400, "Invalid embed subpath");
+      return;
+    }
+    SylphTarget target;
+    try {
+      target = resolveSylphTargetForRegion(regionId);
+    } catch (IOException e) {
+      sendError(exchange, 500, "Unable to resolve region configuration");
+      return;
+    }
+    if (target == null) {
+      sendError(exchange, 404, "Unknown region: " + regionId);
+      return;
+    }
+    if (target.baseUrl() == null || httpClient == null) {
+      sendError(exchange, 503, "Sylph Web is not configured for region: " + regionId);
+      return;
+    }
+    String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+    if ("/api/tool".equals(subPath) && "POST".equals(method)) {
+      try {
+        handleSylphTool(exchange, target.baseUrl(), target.sharedRegion());
+      } catch (PayloadTooLargeException e) {
+        exchange.getResponseHeaders().set("Connection", "close");
+        sendError(exchange, 413, e.getMessage());
+      } catch (BadRequestException e) {
+        sendError(exchange, 400, e.getMessage());
+      }
+      return;
+    }
+    String mountPrefix = "/embed/sylph-region/" + regionId;
+    proxySylphEmbed(exchange, target.baseUrl(), mountPrefix, subPath, target.sharedRegion());
+  }
+
+  private void proxySylphEmbed(
+      HttpExchange exchange,
+      String targetBaseUrl,
+      String mountPrefix,
+      String subPath,
+      String forcedSylphRegion)
+      throws IOException {
     String rawQuery = exchange.getRequestURI().getRawQuery();
-    String targetUri =
-        targetBaseUrl + subPath + (rawQuery != null && !rawQuery.isEmpty() ? "?" + rawQuery : "");
+    String targetPathAndQuery =
+        forcedSylphRegion != null
+            ? appendQueryParam(subPath, rawQuery, "region", forcedSylphRegion)
+            : (subPath + (rawQuery != null && !rawQuery.isEmpty() ? "?" + rawQuery : ""));
+    String targetUri = targetBaseUrl + targetPathAndQuery;
     String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
 
     HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(targetUri));
@@ -1498,7 +1819,17 @@ public final class StudioApiHandlers {
 
     rb.timeout(SYLPH_REQUEST_TIMEOUT);
     if ("POST".equals(method)) {
-      byte[] body = readBodyBytes(exchange);
+      byte[] body;
+      try {
+        body = readBodyBytesBounded(exchange, MAX_BODY_BYTES);
+      } catch (PayloadTooLargeException e) {
+        exchange.getResponseHeaders().set("Connection", "close");
+        sendError(exchange, 413, e.getMessage());
+        return;
+      } catch (BadRequestException e) {
+        sendError(exchange, 400, e.getMessage());
+        return;
+      }
       String reqCt = exchange.getRequestHeaders().getFirst("Content-Type");
       if (reqCt != null && !reqCt.isBlank()) {
         rb.header("Content-Type", reqCt);
@@ -1532,8 +1863,744 @@ public final class StudioApiHandlers {
         .replace("`/api/", "`" + mountPrefix + "/api/")
         .replace("'/events'", "'" + mountPrefix + "/events'")
         .replace("\"/events\"", "\"" + mountPrefix + "/events\"")
+        .replace("'/events?", "'" + mountPrefix + "/events?")
+        .replace("\"/events?", "\"" + mountPrefix + "/events?")
+        .replace("`/events", "`" + mountPrefix + "/events")
         .replace("'/frame.png'", "'" + mountPrefix + "/frame.png'")
-        .replace("\"/frame.png\"", "\"" + mountPrefix + "/frame.png\"");
+        .replace("\"/frame.png\"", "\"" + mountPrefix + "/frame.png\"")
+        .replace("'/frame.png?", "'" + mountPrefix + "/frame.png?")
+        .replace("\"/frame.png?", "\"" + mountPrefix + "/frame.png?")
+        .replace("`/frame.png", "`" + mountPrefix + "/frame.png");
+  }
+
+  // ------------------------------------------------------------------ multi-region API & proxy
+
+  private String parseOptionalRegionQuery(HttpExchange exchange) {
+    String raw = parseQuery(exchange.getRequestURI().getRawQuery()).get("region");
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    String trimmed = raw.trim();
+    if (host.config().primaryRegion().equals(trimmed)) {
+      return null;
+    }
+    try {
+      return RegionBinding.validateId(trimmed);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequestException(e.getMessage());
+    }
+  }
+
+  private void handleRegions(HttpExchange exchange, String method, String rawPath, String[] segs)
+      throws IOException {
+    if (segs.length == 2) {
+      requireMethod(exchange, method, "GET");
+      List<RegionStatus> statuses = host.crossRegionResolver().listRegions();
+      Document doc = host.localizationStore().read();
+      JsonArray.Builder arr = JsonArray.builder();
+      for (RegionStatus rs : statuses) {
+        arr.add(encodeRegionStatus(rs));
+      }
+      sendJson(
+          exchange,
+          200,
+          JsonObject.builder()
+              .put("imports_count", doc.imports().size())
+              .put("multi_region", statuses.size() > 1)
+              .put("ok", true)
+              .put("primary_region", host.config().primaryRegion())
+              .put("regions", arr.build())
+              .build());
+      return;
+    }
+    if ("imports".equals(segs[2])) {
+      handleRegionImports(exchange, method, rawPath, segs);
+      return;
+    }
+    String regionId = decodeSegment(segs[2]);
+    if (segs.length == 3) {
+      if ("PUT".equals(method)) {
+        handlePutRegion(exchange, regionId);
+        return;
+      }
+      if ("DELETE".equals(method)) {
+        handleDeleteRegion(exchange, regionId);
+        return;
+      }
+      exchange.getResponseHeaders().set("Allow", "PUT, DELETE");
+      sendError(exchange, 405, "Method not allowed: " + method);
+      return;
+    }
+    if (segs.length == 4 && "read".equals(segs[3])) {
+      requireMethod(exchange, method, "GET");
+      handleReadRegionRom(exchange, regionId);
+      return;
+    }
+    if (segs.length == 4 && "diff".equals(segs[3])) {
+      requireMethod(exchange, method, "GET");
+      handleDiffRegionRom(exchange, regionId);
+      return;
+    }
+    sendError(exchange, 404, "Unknown regions endpoint: " + rawPath);
+  }
+
+  private void handlePutRegion(HttpExchange exchange, String rawRegionId) throws IOException {
+    String id = RegionBinding.validateId(rawRegionId);
+    JsonObject body = parseBoundedJsonObject(exchange, MAX_REGION_JSON_BYTES);
+    body.rejectUnknownKeys(PUT_REGION_KEYS, false);
+
+    Document curDoc = host.localizationStore().read();
+    RegionMeta existing = curDoc.region(id).orElse(null);
+    boolean isPrimary = id.equals(host.config().primaryRegion());
+
+    String label =
+        body.containsKey("label")
+            ? body.getOptionalString("label")
+            : (existing != null ? existing.label() : id.toUpperCase(Locale.ROOT));
+    String role =
+        body.containsKey("role")
+            ? body.getOptionalString("role")
+            : (existing != null ? existing.role() : (isPrimary ? "primary" : "reference"));
+    String expectedSha =
+        body.containsKey("expected_sha256")
+            ? body.getOptionalString("expected_sha256")
+            : (existing != null ? existing.expectedSha256() : null);
+    Long sizeBytes;
+    if (body.containsKey("size_bytes")) {
+      JsonValue sv = body.get("size_bytes");
+      sizeBytes = (sv instanceof JsonNull) ? null : body.getLong("size_bytes");
+    } else {
+      sizeBytes = existing != null ? existing.sizeBytes() : null;
+    }
+    String mapper =
+        body.containsKey("mapper")
+            ? body.getOptionalString("mapper")
+            : (existing != null ? existing.mapper() : null);
+    String notes =
+        body.containsKey("notes")
+            ? body.getOptionalString("notes")
+            : (existing != null ? existing.notes() : null);
+
+    boolean captureSha = body.getOptionalBool("capture_sha256", false);
+    if (captureSha) {
+      Optional<RegionStatus> current = host.crossRegionResolver().regionStatus(id);
+      if (current.isEmpty() || !current.get().romLoaded()) {
+        sendError(exchange, 400, "No local ROM is loaded for region: " + id);
+        return;
+      }
+      RegionStatus rs = current.get();
+      expectedSha = rs.romSha256();
+      sizeBytes = rs.sizeBytes();
+      if (rs.mapper() != null) {
+        mapper = rs.mapper();
+      }
+    }
+
+    RegionMeta updated = new RegionMeta(id, label, role, expectedSha, sizeBytes, mapper, notes);
+    host.localizationStore().putRegion(updated);
+    RegionStatus status = host.crossRegionResolver().regionStatus(id).orElseThrow();
+    sendJson(
+        exchange,
+        200,
+        JsonObject.builder().put("ok", true).put("region", encodeRegionStatus(status)).build());
+  }
+
+  private void handleDeleteRegion(HttpExchange exchange, String rawRegionId) throws IOException {
+    String id = RegionBinding.validateId(rawRegionId);
+    boolean removed = host.localizationStore().deleteRegion(id, host.config().primaryRegion());
+    if (!removed) {
+      sendError(exchange, 404, "Declared region not found: " + id);
+      return;
+    }
+    sendJson(exchange, 200, JsonObject.builder().put("deleted", id).put("ok", true).build());
+  }
+
+  private void handleReadRegionRom(HttpExchange exchange, String rawRegionId) throws IOException {
+    String id = RegionBinding.validateId(rawRegionId);
+    Map<String, String> q = parseQuery(exchange.getRequestURI().getRawQuery());
+    long offset = LocalizationStore.parseUnsignedLong(q.get("offset"), "offset");
+    long lenLong = LocalizationStore.parseUnsignedLong(q.get("length"), "length");
+    if (lenLong < 1 || lenLong > CrossRegionResolver.MAX_API_READ_BYTES) {
+      throw new BadRequestException(
+          "length must be between 1 and " + CrossRegionResolver.MAX_API_READ_BYTES);
+    }
+    int length = (int) lenLong;
+    byte[] slice = host.crossRegionResolver().readRomSlice(id, offset, length);
+    sendJson(
+        exchange,
+        200,
+        JsonObject.builder()
+            .put("base64", Base64.getEncoder().encodeToString(slice))
+            .put("hex", Hashes.toHexLower(slice))
+            .put("length", slice.length)
+            .put("offset", offset)
+            .put("offset_hex", formatOffsetHex(offset))
+            .put("ok", true)
+            .put("region", id)
+            .put("sha256", Hashes.sha256Hex(slice))
+            .build());
+  }
+
+  private void handleDiffRegionRom(HttpExchange exchange, String rawRegionId) throws IOException {
+    String id = RegionBinding.validateId(rawRegionId);
+    Map<String, String> q = parseQuery(exchange.getRequestURI().getRawQuery());
+    String otherRaw = q.get("other");
+    if (otherRaw == null || otherRaw.isBlank()) {
+      throw new BadRequestException("Missing required query parameter: other");
+    }
+    String other = RegionBinding.validateId(otherRaw.trim());
+    long offset = LocalizationStore.parseUnsignedLong(q.get("offset"), "offset");
+    String otherOffRaw = q.get("other_offset");
+    long otherOffset =
+        (otherOffRaw == null || otherOffRaw.isBlank())
+            ? offset
+            : LocalizationStore.parseUnsignedLong(otherOffRaw, "other_offset");
+    long lenLong = LocalizationStore.parseUnsignedLong(q.get("length"), "length");
+    if (lenLong < 1 || lenLong > CrossRegionResolver.MAX_API_READ_BYTES) {
+      throw new BadRequestException(
+          "length must be between 1 and " + CrossRegionResolver.MAX_API_READ_BYTES);
+    }
+    int limit = CrossRegionResolver.DEFAULT_DIFF_LIMIT;
+    String limitRaw = q.get("limit");
+    if (limitRaw != null && !limitRaw.isBlank()) {
+      long limLong = LocalizationStore.parseUnsignedLong(limitRaw, "limit");
+      if (limLong < 1 || limLong > CrossRegionResolver.MAX_DIFF_LIMIT) {
+        throw new BadRequestException(
+            "limit must be between 1 and " + CrossRegionResolver.MAX_DIFF_LIMIT);
+      }
+      limit = (int) limLong;
+    }
+    DiffResult diff =
+        host.crossRegionResolver().diffRomSlices(id, offset, other, otherOffset, (int) lenLong, limit);
+    JsonArray.Builder diffsArr = JsonArray.builder();
+    for (ByteDiff d : diff.diffs()) {
+      diffsArr.add(
+          JsonObject.builder()
+              .put("a", d.a())
+              .put("a_hex", String.format(Locale.ROOT, "0x%02X", d.a()))
+              .put("b", d.b())
+              .put("b_hex", String.format(Locale.ROOT, "0x%02X", d.b()))
+              .put("index", d.index())
+              .put("offset", d.offset())
+              .put("offset_hex", formatOffsetHex(d.offset()))
+              .put("other_offset", d.otherOffset())
+              .put("other_offset_hex", formatOffsetHex(d.otherOffset()))
+              .build());
+    }
+    sendJson(
+        exchange,
+        200,
+        JsonObject.builder()
+            .put("diff_count", diff.diffCount())
+            .put("diffs", diffsArr.build())
+            .put("length", diff.length())
+            .put("offset", diff.offset())
+            .put("offset_hex", formatOffsetHex(diff.offset()))
+            .put("ok", true)
+            .put("other", diff.other())
+            .put("other_offset", diff.otherOffset())
+            .put("other_offset_hex", formatOffsetHex(diff.otherOffset()))
+            .put("region", diff.region())
+            .put("truncated", diff.truncated())
+            .build());
+  }
+
+  private void handleRegionImports(
+      HttpExchange exchange, String method, String rawPath, String[] segs) throws IOException {
+    if (segs.length == 3) {
+      if ("GET".equals(method)) {
+        Document doc = host.localizationStore().read();
+        JsonArray.Builder arr = JsonArray.builder();
+        for (ImportEntry e : doc.imports()) {
+          arr.add(e.toJson());
+        }
+        sendJson(
+            exchange,
+            200,
+            JsonObject.builder()
+                .put("count", doc.imports().size())
+                .put("imports", arr.build())
+                .put("ok", true)
+                .build());
+        return;
+      }
+      if ("POST".equals(method)) {
+        JsonObject body = parseBoundedJsonObject(exchange, MAX_REGION_JSON_BYTES);
+        ImportEntry entry = LocalizationStore.parseImportEntry(body);
+        host.localizationStore().putImport(entry);
+        sendJson(
+            exchange,
+            200,
+            JsonObject.builder().put("import", entry.toJson()).put("ok", true).build());
+        return;
+      }
+      exchange.getResponseHeaders().set("Allow", "GET, POST");
+      sendError(exchange, 405, "Method not allowed: " + method);
+      return;
+    }
+    if (segs.length == 4 && "resolve".equals(segs[3])) {
+      requireMethod(exchange, method, "POST");
+      JsonObject body = parseOptionalBoundedJsonObject(exchange, MAX_REGION_JSON_BYTES);
+      Set<String> filterIds = null;
+      if (body != null) {
+        body.rejectUnknownKeys(RESOLVE_IMPORTS_KEYS, false);
+        JsonArray idsArr = body.getOptionalArray("ids");
+        if (idsArr != null) {
+          filterIds = new LinkedHashSet<>(idsArr.size());
+          for (int i = 0; i < idsArr.size(); i++) {
+            String item = idsArr.get(i).asString();
+            if (!isSafeSegment(item)) {
+              throw new BadRequestException("Invalid import id in filter: " + item);
+            }
+            filterIds.add(item);
+          }
+        }
+      }
+      List<ResolvedImport> resolved = host.crossRegionResolver().resolveImports(filterIds);
+      JsonArray.Builder results = JsonArray.builder();
+      int passed = 0;
+      for (ResolvedImport r : resolved) {
+        if (r.ok()) {
+          passed++;
+        }
+        JsonObject.Builder rb =
+            JsonObject.builder()
+                .put("bytes", r.bytes())
+                .put("id", r.id())
+                .put("ok", r.ok())
+                .put("status", r.status());
+        if (r.sha256() != null) {
+          rb.put("sha256", r.sha256());
+        }
+        if (r.error() != null) {
+          rb.put("error", r.error());
+        }
+        results.add(rb.build());
+      }
+      int failed = resolved.size() - passed;
+      sendJson(
+          exchange,
+          200,
+          JsonObject.builder()
+              .put("all_ok", failed == 0)
+              .put("count", resolved.size())
+              .put("failed", failed)
+              .put("ok", true)
+              .put("passed", passed)
+              .put("results", results.build())
+              .build());
+      return;
+    }
+    if (segs.length == 4) {
+      requireMethod(exchange, method, "DELETE");
+      String importId = decodeSegment(segs[3]);
+      boolean removed = host.localizationStore().deleteImport(importId);
+      if (!removed) {
+        sendError(exchange, 404, "Import not found: " + importId);
+        return;
+      }
+      sendJson(
+          exchange, 200, JsonObject.builder().put("deleted", importId).put("ok", true).build());
+      return;
+    }
+    sendError(exchange, 404, "Unknown region imports endpoint: " + rawPath);
+  }
+
+  private void handleSylphRegionProxy(
+      HttpExchange exchange, String method, String rawPath, String[] segs) throws IOException {
+    if (segs.length < 4) {
+      sendError(exchange, 404, "Unknown region Sylph proxy endpoint: " + rawPath);
+      return;
+    }
+    String regionId = RegionBinding.validateId(decodeSegment(segs[2]));
+    String prefix = "/api/sylph-region/" + segs[2];
+    String subPath = rawPath.startsWith(prefix) ? rawPath.substring(prefix.length()) : "";
+    if (!isSafeUpstreamSubPath(subPath)) {
+      throw new BadRequestException("Invalid Sylph proxy subpath");
+    }
+    SylphTarget target = resolveSylphTargetForRegion(regionId);
+    if (target == null) {
+      sendError(exchange, 404, "Unknown region: " + regionId);
+      return;
+    }
+    if (target.baseUrl() == null || httpClient == null) {
+      sendError(exchange, 503, "Sylph Web is not configured for region: " + regionId);
+      return;
+    }
+    String sharedRegion = target.sharedRegion();
+    String rawQuery = exchange.getRequestURI().getRawQuery();
+
+    if ("/tool".equals(subPath) || "/api/tool".equals(subPath)) {
+      requireMethod(exchange, method, "POST");
+      handleSylphTool(exchange, target.baseUrl(), sharedRegion);
+      return;
+    }
+    if ("/rom/swap".equals(subPath) || "/api/rom/swap".equals(subPath)) {
+      requireMethod(exchange, method, "POST");
+      handleSylphRomSwap(
+          exchange, target.baseUrl(), sharedRegion, host.config().regionRomPath(regionId));
+      return;
+    }
+    if ("/status".equals(subPath)) {
+      subPath = "/api/status";
+    }
+    if (SAFE_REGION_STREAM_PATHS.contains(subPath)) {
+      requireMethod(exchange, method, "GET");
+      proxySylphEmbed(
+          exchange, target.baseUrl(), "/embed/sylph-region/" + regionId, subPath, sharedRegion);
+      return;
+    }
+    String upstreamPath =
+        sharedRegion != null
+            ? appendQueryParam(subPath, rawQuery, "region", sharedRegion)
+            : (subPath + (rawQuery != null && !rawQuery.isEmpty() ? "?" + rawQuery : ""));
+    if ("GET".equals(method) && SAFE_REGION_GET_PATHS.contains(subPath)) {
+      String defaultCt =
+          "/frame.png".equals(subPath) ? "image/png" : "application/json; charset=utf-8";
+      proxySylphGet(exchange, target.baseUrl(), upstreamPath, defaultCt);
+      return;
+    }
+    if ("POST".equals(method) && SAFE_REGION_POST_PATHS.contains(subPath)) {
+      byte[] body = readBodyBytesBounded(exchange, MAX_REGION_JSON_BYTES);
+      try {
+        HttpResponse<byte[]> resp = sendSylphPost(target.baseUrl(), upstreamPath, body);
+        String ct =
+            resp.headers().firstValue("Content-Type").orElse("application/json; charset=utf-8");
+        sendBytes(exchange, resp.statusCode(), ct, resp.body());
+      } catch (IOException e) {
+        sendError(
+            exchange, 502, "Failed to reach Sylph Web for region '" + regionId + "'");
+      }
+      return;
+    }
+    if (SAFE_REGION_GET_PATHS.contains(subPath) || SAFE_REGION_POST_PATHS.contains(subPath)) {
+      sendError(exchange, 405, "Method not allowed: " + method);
+      return;
+    }
+    sendError(exchange, 404, "Unknown region Sylph proxy endpoint: " + rawPath);
+  }
+
+  private void handleSylphRegions(HttpExchange exchange) throws IOException {
+    proxyOptionalMultiRomEndpoint(exchange, "GET", "/api/regions", null);
+  }
+
+  private void handleSylphLockstep(HttpExchange exchange, String method) throws IOException {
+    byte[] payload = null;
+    if ("POST".equals(method)) {
+      JsonObject body = parseBoundedJsonObject(exchange, MAX_LOCKSTEP_JSON_BYTES);
+      validateLockstepConfigBody(body);
+      payload = JsonCanonical.formatCompactBytes(body);
+    }
+    proxyOptionalMultiRomEndpoint(exchange, method, "/api/lockstep", payload);
+  }
+
+  private void proxyOptionalMultiRomEndpoint(
+      HttpExchange exchange, String method, String upstreamPath, byte[] postBody)
+      throws IOException {
+    if (sylphBaseUrl == null || httpClient == null) {
+      sendJson(
+          exchange,
+          200,
+          JsonObject.builder()
+              .put("error", "Sylph Web proxy is disabled")
+              .put("ok", false)
+              .put("online", false)
+              .put("supported", false)
+              .build());
+      return;
+    }
+    try {
+      HttpResponse<byte[]> resp;
+      if ("POST".equals(method)) {
+        resp = sendSylphPost(sylphBaseUrl, upstreamPath, postBody);
+      } else {
+        HttpRequest.Builder rb =
+            HttpRequest.newBuilder(URI.create(sylphBaseUrl + upstreamPath))
+                .timeout(SYLPH_REQUEST_TIMEOUT)
+                .GET();
+        if (sylphPassword != null) {
+          rb.header("X-Sylph-Password", sylphPassword);
+        }
+        try {
+          resp = httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("Sylph Web request interrupted", e);
+        }
+      }
+      int code = resp.statusCode();
+      if (code == 404 || code == 405 || code == 501 || code == 502 || code == 503) {
+        sendJson(
+            exchange,
+            200,
+            JsonObject.builder()
+                .put("error", "Multi-ROM endpoint unavailable on attached Sylph (HTTP " + code + ")")
+                .put("ok", false)
+                .put("online", code < 500)
+                .put("supported", false)
+                .put("upstream_status", code)
+                .build());
+        return;
+      }
+      if (code >= 200 && code < 300) {
+        JsonObject parsed = tryParseJsonObject(resp.body());
+        if (parsed != null) {
+          JsonObject.Builder out = JsonObject.builder().putAll(parsed);
+          if (!parsed.containsKey("supported")) {
+            out.put("supported", true);
+          }
+          sendJson(exchange, 200, out.build());
+          return;
+        }
+      }
+      String ct =
+          resp.headers().firstValue("Content-Type").orElse("application/json; charset=utf-8");
+      sendBytes(exchange, code, ct, resp.body());
+    } catch (IOException e) {
+      sendJson(
+          exchange,
+          200,
+          JsonObject.builder()
+              .put("error", "Attached Sylph Web server is unreachable")
+              .put("ok", false)
+              .put("online", false)
+              .put("supported", false)
+              .put("upstream_status", 502)
+              .build());
+    }
+  }
+
+  private static void validateLockstepConfigBody(JsonObject body) {
+    body.rejectUnknownKeys(LOCKSTEP_POST_KEYS, false);
+    if (body.containsKey("enabled") && !(body.get("enabled") instanceof JsonNull)) {
+      if (!(body.get("enabled") instanceof JsonBool)) {
+        throw new BadRequestException("enabled must be a boolean");
+      }
+    }
+    if (body.containsKey("broadcast_input") && !(body.get("broadcast_input") instanceof JsonNull)) {
+      if (!(body.get("broadcast_input") instanceof JsonBool)) {
+        throw new BadRequestException("broadcast_input must be a boolean");
+      }
+    }
+    if (body.containsKey("members") && !(body.get("members") instanceof JsonNull)) {
+      JsonArray members = body.getArray("members");
+      if (members.size() > LocalizationStore.MAX_REGIONS) {
+        throw new BadRequestException("Too many lockstep members");
+      }
+      for (int i = 0; i < members.size(); i++) {
+        RegionBinding.validateSylphRegion(members.get(i).asString());
+      }
+    }
+    if (body.containsKey("offsets") && !(body.get("offsets") instanceof JsonNull)) {
+      JsonObject offsets = body.getObject("offsets");
+      if (offsets.size() > LocalizationStore.MAX_REGIONS) {
+        throw new BadRequestException("Too many lockstep offsets");
+      }
+      for (Map.Entry<String, JsonValue> entry : offsets.entries()) {
+        RegionBinding.validateSylphRegion(entry.getKey());
+        if (!(entry.getValue() instanceof JsonInt iv)) {
+          throw new BadRequestException("offsets values must be integers");
+        }
+        if (iv.value() < -6000 || iv.value() > 6000) {
+          throw new BadRequestException("offsets must be in [-6000, 6000]");
+        }
+      }
+    }
+  }
+
+  private static String validateLockstepArgs(JsonObject args) {
+    if (args == null) {
+      return null;
+    }
+    if (args.containsKey("path") || args.containsKey("file")) {
+      return "Arbitrary file path parameters are disallowed for sylph_lockstep";
+    }
+    String op = args.getOptionalString("op");
+    if (op != null && !op.isBlank()) {
+      String normOp = op.trim().toLowerCase(Locale.ROOT);
+      if (!SAFE_LOCKSTEP_OPS.contains(normOp)) {
+        return "Disallowed sylph_lockstep operation via proxy: " + op;
+      }
+      if ("diff".equals(normOp)) {
+        String mode = args.getOptionalString("mode");
+        if (mode != null && !mode.isBlank()) {
+          String normMode = mode.trim().toLowerCase(Locale.ROOT);
+          if (!SAFE_LOCKSTEP_DIFF_MODES.contains(normMode)) {
+            return "Invalid sylph_lockstep diff mode: " + mode;
+          }
+        }
+      }
+    }
+    for (String slotKey : List.of("slot", "name", "pair")) {
+      String val = args.getOptionalString(slotKey);
+      if (val != null && !val.isEmpty() && !isSafeSegment(val)) {
+        return "Invalid " + slotKey + " identifier for sylph_lockstep: " + val;
+      }
+    }
+    for (String regKey : List.of("region", "other", "region_a", "region_b")) {
+      String val = args.getOptionalString(regKey);
+      if (val != null && !val.isEmpty() && !RegionBinding.ID_PATTERN.matcher(val).matches()) {
+        return "Invalid " + regKey + " slug for sylph_lockstep";
+      }
+    }
+    JsonArray members = args.getOptionalArray("members");
+    if (members != null) {
+      for (int i = 0; i < members.size(); i++) {
+        JsonValue v = members.get(i);
+        if (!v.isString() || !RegionBinding.ID_PATTERN.matcher(v.asString()).matches()) {
+          return "Invalid member region slug in sylph_lockstep";
+        }
+      }
+    }
+    return null;
+  }
+
+  private SylphTarget resolveSylphTargetForRegion(String regionId) throws IOException {
+    RegionBinding binding = host.config().regionBinding(regionId);
+    if (binding == null) {
+      if (!host.crossRegionResolver().hasRegion(regionId)) {
+        return null;
+      }
+      return new SylphTarget(null, null, false);
+    }
+    if (host.config().hasDedicatedSylph(regionId)) {
+      return new SylphTarget(
+          normalizeBaseUrl(host.config().effectiveSylphUrl(regionId)),
+          binding.sylphRegion(),
+          true);
+    }
+    if (sylphBaseUrl != null) {
+      return new SylphTarget(sylphBaseUrl, binding.sylphRegion(), false);
+    }
+    return new SylphTarget(null, null, false);
+  }
+
+  private static JsonObject encodeRegionStatus(RegionStatus rs) {
+    JsonObject.Builder b =
+        JsonObject.builder()
+            .put("declared", rs.declared())
+            .put("id", rs.id())
+            .put("label", rs.label())
+            .put("primary", rs.primary())
+            .put("project_loaded", rs.projectLoaded())
+            .put("role", rs.role())
+            .put("rom_loaded", rs.romLoaded())
+            .put("sylph_configured", rs.sylphConfigured())
+            .put("sylph_mode", rs.sylphMode());
+    if (rs.romName() != null) {
+      b.put("rom_name", rs.romName());
+    }
+    if (rs.romSha256() != null) {
+      b.put("rom_sha256", rs.romSha256());
+    }
+    if (rs.expectedSha256() != null) {
+      b.put("expected_sha256", rs.expectedSha256());
+    }
+    if (rs.sha256Match() != null) {
+      b.put("sha256_match", rs.sha256Match());
+    }
+    if (rs.sizeBytes() != null) {
+      b.put("size_bytes", rs.sizeBytes());
+    }
+    if (rs.mapper() != null) {
+      b.put("mapper", rs.mapper());
+    }
+    if (rs.notes() != null) {
+      b.put("notes", rs.notes());
+    }
+    if (rs.sylphRegion() != null) {
+      b.put("sylph_region", rs.sylphRegion());
+    }
+    if (rs.error() != null) {
+      b.put("error", rs.error());
+    }
+    return b.build();
+  }
+
+  private static JsonObject parseBoundedJsonObject(HttpExchange exchange, int maxBytes)
+      throws IOException {
+    byte[] bytes = readBodyBytesBounded(exchange, maxBytes);
+    if (bytes.length == 0) {
+      throw new BadRequestException("Request body must be a JSON object");
+    }
+    return JsonParser.parseObject(bytes);
+  }
+
+  private static JsonObject parseOptionalBoundedJsonObject(HttpExchange exchange, int maxBytes)
+      throws IOException {
+    byte[] bytes = readBodyBytesBounded(exchange, maxBytes);
+    if (bytes.length == 0) {
+      return null;
+    }
+    String trimmed = new String(bytes, StandardCharsets.UTF_8).trim();
+    if (trimmed.isEmpty()) {
+      return null;
+    }
+    return JsonParser.parseObject(trimmed);
+  }
+
+  static String appendQueryParam(String path, String rawQuery, String key, String value) {
+    StringBuilder q = new StringBuilder();
+    if (rawQuery != null && !rawQuery.isEmpty()) {
+      for (String pair : rawQuery.split("&")) {
+        if (pair.isEmpty()) {
+          continue;
+        }
+        int eq = pair.indexOf('=');
+        String rawKey = eq < 0 ? pair : pair.substring(0, eq);
+        String decodedKey;
+        try {
+          decodedKey = decodeSegment(rawKey);
+        } catch (IllegalArgumentException e) {
+          decodedKey = rawKey;
+        }
+        if (key.equals(decodedKey)) {
+          continue;
+        }
+        if (q.length() > 0) {
+          q.append('&');
+        }
+        q.append(pair);
+      }
+    }
+    if (q.length() > 0) {
+      q.append('&');
+    }
+    q.append(URLEncoder.encode(key, StandardCharsets.UTF_8))
+        .append('=')
+        .append(URLEncoder.encode(value, StandardCharsets.UTF_8));
+    return path + "?" + q;
+  }
+
+  private static boolean isSafeUpstreamSubPath(String subPath) {
+    if (subPath == null
+        || subPath.isEmpty()
+        || !subPath.startsWith("/")
+        || subPath.length() > 512
+        || subPath.contains("..")
+        || subPath.contains("//")
+        || subPath.indexOf('\\') >= 0
+        || subPath.indexOf('\0') >= 0) {
+      return false;
+    }
+    String lower = subPath.toLowerCase(Locale.ROOT);
+    if (lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")) {
+      return false;
+    }
+    for (int i = 0; i < subPath.length(); i++) {
+      char c = subPath.charAt(i);
+      if (c <= 0x20 || (c >= 0x7F && c <= 0x9F)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static String formatOffsetHex(long offset) {
+    return String.format(Locale.ROOT, "0x%06X", offset);
   }
 
   private String resolveTargetSylphUrl(String targetSel) {

@@ -6,6 +6,172 @@ const suites = new Map();
 export const MAX_ROM_UPLOAD_BYTES = 16 * 1024 * 1024;
 export const MAX_PATCH_UPLOAD_BYTES = 4 * 1024 * 1024;
 export const ROM_RELOAD_MODES = new Set(["keep_state", "load_state", "cold_boot"]);
+export const REGION_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const PAIR_SLOT_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+export function isValidRegionSlug(id) {
+  return typeof id === "string" && REGION_SLUG_RE.test(id);
+}
+
+export function isValidPairSlot(slot) {
+  return typeof slot === "string" && slot !== "." && slot !== ".." && PAIR_SLOT_RE.test(slot);
+}
+
+export function regionEmbedUrl(region, { muted = false } = {}) {
+  const id = typeof region === "string" ? region : region?.id;
+  if (!isValidRegionSlug(id)) return "about:blank";
+  const sylphRegion =
+    typeof region === "object" && isValidRegionSlug(region?.sylph_region)
+      ? region.sylph_region
+      : id;
+  return (
+    `/embed/sylph-region/${encodeURIComponent(id)}/?view=play&embed=1` +
+    `&region=${encodeURIComponent(sylphRegion)}` +
+    (muted ? "&muted=1" : "")
+  );
+}
+
+export function regionToolEndpoint(regionId) {
+  return `/api/sylph-region/${encodeURIComponent(regionId)}/tool`;
+}
+
+export function regionRomSwapEndpoint(regionId) {
+  return `/api/sylph-region/${encodeURIComponent(regionId)}/rom/swap`;
+}
+
+export function buildCompareSources(status) {
+  const regions = Array.isArray(status?.regions) ? status.regions : [];
+  const configured = regions.filter((r) => r && isValidRegionSlug(r.id) && r.sylph_configured);
+  const sources = [];
+  for (const r of configured) {
+    sources.push({
+      key: `region:${r.id}`,
+      kind: "region",
+      id: r.id,
+      label: r.label && r.label !== r.id ? `${r.label} (${r.id})` : r.id,
+      sylphMode: r.sylph_mode || "shared",
+      sylphRegion: isValidRegionSlug(r.sylph_region) ? r.sylph_region : r.id,
+      embedUrl: (muted) => regionEmbedUrl(r, { muted }),
+      toolEndpoint: regionToolEndpoint(r.id),
+      swapEndpoint: regionRomSwapEndpoint(r.id),
+    });
+  }
+  if (status?.sylph_enabled) {
+    sources.push({
+      key: "a",
+      kind: "legacy",
+      id: "a",
+      label: "A · Primary",
+      sylphMode: "legacy",
+      sylphRegion: null,
+      embedUrl: (muted) => `/embed/sylph-a/?view=play&embed=1${muted ? "&muted=1" : ""}`,
+      toolEndpoint: "/api/sylph/tool",
+      swapEndpoint: "/api/sylph/rom/swap",
+    });
+  }
+  if (status?.sylph_compare_enabled) {
+    sources.push({
+      key: "b",
+      kind: "legacy",
+      id: "b",
+      label: "B · Compare",
+      sylphMode: "legacy",
+      sylphRegion: null,
+      embedUrl: (muted) => `/embed/sylph-b/?view=play&embed=1${muted ? "&muted=1" : ""}`,
+      toolEndpoint: "/api/sylph-b/tool",
+      swapEndpoint: "/api/sylph-b/rom/swap",
+    });
+  }
+  const hasMultiRegion = regions.length > 1 || configured.length > 1;
+  let defaultA = "";
+  let defaultB = "";
+  if (configured.length >= 2) {
+    defaultA = `region:${configured[0].id}`;
+    defaultB = `region:${configured[1].id}`;
+  } else {
+    if (status?.sylph_enabled) defaultA = "a";
+    else if (sources.length > 0) defaultA = sources[0].key;
+    if (status?.sylph_compare_enabled) defaultB = "b";
+  }
+  return { sources, configured, defaultA, defaultB, hasMultiRegion };
+}
+
+export function formatLockstepDiff(res) {
+  const payload = res && typeof res === "object" && res.result && typeof res.result === "object" ? res.result : res;
+  if (!payload || typeof payload !== "object") return "Diff: unavailable";
+  if (res?.ok === false && res?.error) return `Diff: ${res.error}`;
+  if (
+    payload.identical === true ||
+    payload.diff_count === 0 ||
+    payload.changed_pixels === 0 ||
+    payload.changed_bytes === 0
+  ) {
+    return "Diff: identical";
+  }
+  if (Number.isFinite(payload.changed_pixels)) return `Diff: ${payload.changed_pixels} px differ`;
+  if (Number.isFinite(payload.diff_count)) return `Diff: ${payload.diff_count} differ`;
+  if (Number.isFinite(payload.changed_bytes)) return `Diff: ${payload.changed_bytes} B differ`;
+  if (typeof payload.summary === "string" && payload.summary.trim()) return `Diff: ${payload.summary.trim()}`;
+  return "Diff: completed";
+}
+
+export async function saveOrLoadPair({
+  post,
+  op,
+  slot,
+  sourceA,
+  sourceB,
+  serverSupported = false,
+}) {
+  if (op !== "save" && op !== "load") {
+    throw new Error("Invalid pair operation: " + op);
+  }
+  const cleanSlot = String(slot || "").trim();
+  if (!isValidPairSlot(cleanSlot)) {
+    throw new Error("Use 1–64 letters, digits, '.', '_' or '-' for pair slot");
+  }
+  const bothShared =
+    sourceA?.kind === "region" &&
+    sourceB?.kind === "region" &&
+    sourceA.sylphMode === "shared" &&
+    sourceB.sylphMode === "shared";
+  if (serverSupported && bothShared) {
+    const r = await post("/api/sylph/tool", {
+      tool: "sylph_lockstep",
+      args: {
+        op: op === "save" ? "save_pair" : "load_pair",
+        slot: cleanSlot,
+        members: [sourceA.sylphRegion, sourceB.sylphRegion],
+      },
+    });
+    if (r?.ok !== false) {
+      return { mode: "lockstep", slot: cleanSlot, result: r };
+    }
+    throw new Error(r?.error || `Lockstep ${op} pair failed`);
+  }
+  const targets = [sourceA, sourceB].filter((x) => x && x.toolEndpoint);
+  if (targets.length === 0) {
+    throw new Error("No Sylph targets selected");
+  }
+  const seen = new Set();
+  const calls = [];
+  for (const t of targets) {
+    if (seen.has(t.toolEndpoint)) continue;
+    seen.add(t.toolEndpoint);
+    calls.push(
+      post(t.toolEndpoint, {
+        tool: "sylph_state",
+        args: op === "load" ? { op: "load", slot: cleanSlot, allow_rom_mismatch: true } : { op: "save", slot: cleanSlot },
+      })
+    );
+  }
+  const results = await Promise.all(calls);
+  const failed = results.find((r) => r?.ok === false);
+  if (failed) {
+    throw new Error(failed.error || `State ${op} failed on one region`);
+  }
+  return { mode: "fanout", slot: cleanSlot, count: results.length, results };
+}
 
 export function romSwapEndpoint(target = "a") {
   return target === "b" ? "/api/sylph-b/rom/swap" : "/api/sylph/rom/swap";
@@ -197,12 +363,23 @@ export function isEditableOrProtectedTarget(target) {
 export function attachPlayKeyForwarding({
   root,
   getFrame,
+  getExtraFrames = () => [],
   isClosed = () => false,
   win = globalThis.window,
   doc = globalThis.document,
 }) {
   const heldCodes = new Set();
   let detached = false;
+
+  const targetFrames = () => {
+    const out = [];
+    const primary = getFrame?.();
+    if (primary) out.push(primary);
+    for (const extra of getExtraFrames?.() || []) {
+      if (extra && !out.includes(extra)) out.push(extra);
+    }
+    return out;
+  };
 
   const isActive = () => {
     if (detached || isClosed() || !root?.isConnected || !getFrame?.()) return false;
@@ -215,8 +392,7 @@ export function attachPlayKeyForwarding({
 
   const release = () => {
     heldCodes.clear();
-    const frame = getFrame?.();
-    if (frame) postSylphMessage(frame, { type: "sylph:release" });
+    for (const frame of targetFrames()) postSylphMessage(frame, { type: "sylph:release" });
   };
 
   const onKeyDown = (ev) => {
@@ -227,7 +403,8 @@ export function attachPlayKeyForwarding({
     if (isEditableOrProtectedTarget(ev.target)) return;
     ev.preventDefault?.();
     heldCodes.add(code);
-    postSylphMessage(getFrame(), buildSylphKeyMessage(code, true, ev.repeat));
+    const msg = buildSylphKeyMessage(code, true, ev.repeat);
+    for (const frame of targetFrames()) postSylphMessage(frame, msg);
   };
 
   const onKeyUp = (ev) => {
@@ -236,10 +413,11 @@ export function attachPlayKeyForwarding({
     if (!PLAY_FORWARDED_CODES.has(code)) return;
     const wasHeld = heldCodes.delete(code);
     if (wasHeld) {
-      const frame = getFrame?.();
-      if (frame) {
+      const frames = targetFrames();
+      if (frames.length > 0) {
         ev.preventDefault?.();
-        postSylphMessage(frame, buildSylphKeyMessage(code, false, ev.repeat));
+        const msg = buildSylphKeyMessage(code, false, ev.repeat);
+        for (const frame of frames) postSylphMessage(frame, msg);
       }
       return;
     }
@@ -247,7 +425,8 @@ export function attachPlayKeyForwarding({
     if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (isEditableOrProtectedTarget(ev.target)) return;
     ev.preventDefault?.();
-    postSylphMessage(getFrame(), buildSylphKeyMessage(code, false, ev.repeat));
+    const msg = buildSylphKeyMessage(code, false, ev.repeat);
+    for (const frame of targetFrames()) postSylphMessage(frame, msg);
   };
 
   const onBlur = () => {
@@ -398,7 +577,9 @@ export async function mountPlay(container, ctx) {
 
   const a = Boolean(s.sylph_enabled);
   const b = Boolean(s.sylph_compare_enabled);
-  if (!a && !b) {
+  const cmpCfg = buildCompareSources(s);
+  const multiRegion = cmpCfg.configured.length >= 2;
+  if (!a && !b && !multiRegion) {
     message.textContent = "No Sylph targets configured. Start Studio with --sylph-url.";
     return cleanup;
   }
@@ -407,21 +588,40 @@ export async function mountPlay(container, ctx) {
   viewers.className = "ide-play-views";
   controls.before(viewers);
 
-  function addView(id, title) {
+  function addView(id, title, customSrc = null) {
     const pane = add(viewers, "section");
-    add(pane, "h3", title);
+    const heading = add(pane, "h3", title);
     const frame = add(pane, "iframe");
     frame.title = title;
-    frame.src = "/embed/sylph-" + id + "/?view=play&embed=1" + (id === "b" ? "&muted=1" : "");
+    frame.src =
+      customSrc || "/embed/sylph-" + id + "/?view=play&embed=1" + (id === "b" ? "&muted=1" : "");
     if (id === "a") frameA = frame;
     if (id === "b") frameB = frame;
+    return { pane, heading, frame };
   }
-  if (a) addView("a", "A · Primary");
-  if (b) addView("b", "B · Compare (muted)");
+  let headingA = null;
+  let headingB = null;
+  let sourceKeyA = cmpCfg.defaultA;
+  let sourceKeyB = cmpCfg.defaultB;
+  let audioMode = "a";
+  let lockstepEnabled = false;
+  let serverLockstepSupported = false;
+  const findSource = (key) => cmpCfg.sources.find((x) => x.key === key) || null;
+  if (multiRegion) {
+    const sa = findSource(sourceKeyA);
+    const sb = findSource(sourceKeyB);
+    headingA = addView("a", sa ? sa.label : "Region A", sa ? sa.embedUrl(false) : "about:blank").heading;
+    headingB = addView("b", sb ? sb.label : "Region B", sb ? sb.embedUrl(true) : "about:blank").heading;
+  } else {
+    if (a) addView("a", "A · Primary");
+    if (b) addView("b", "B · Compare (muted)");
+  }
   if (frameA) {
     detachKeyboard = attachPlayKeyForwarding({
       root,
       getFrame: () => frameA,
+      getExtraFrames: () =>
+        multiRegion && lockstepEnabled && !serverLockstepSupported && frameB ? [frameB] : [],
       isClosed: () => closed,
     });
   }
@@ -521,6 +721,167 @@ export async function mountPlay(container, ctx) {
     opt.value = value;
     return opt;
   };
+  if (multiRegion) {
+    const regStrip = add(controls, "div");
+    regStrip.className = "ide-play-region-strip";
+    const regTitle = add(regStrip, "span", "Regions");
+    regTitle.className = "ide-play-strip-label";
+
+    const selA = add(add(regStrip, "label", "Region A"), "select");
+    selA.parentNode.className = "ide-play-inline-field";
+    selA.setAttribute("data-role", "play-region-a");
+    selA.setAttribute("aria-label", "Region A");
+    const selB = add(add(regStrip, "label", "Region B"), "select");
+    selB.parentNode.className = "ide-play-inline-field";
+    selB.setAttribute("data-role", "play-region-b");
+    selB.setAttribute("aria-label", "Region B");
+    for (const src of cmpCfg.sources) {
+      addOption(selA, src.label, src.key);
+      addOption(selB, src.label, src.key);
+    }
+    selA.value = sourceKeyA;
+    selB.value = sourceKeyB;
+
+    const audioSel = add(add(regStrip, "label", "Audio"), "select");
+    audioSel.parentNode.className = "ide-play-inline-field";
+    audioSel.setAttribute("data-role", "play-region-audio");
+    audioSel.setAttribute("aria-label", "Audio source");
+    addOption(audioSel, "A", "a");
+    addOption(audioSel, "B", "b");
+    addOption(audioSel, "Mute", "mute");
+    audioSel.value = audioMode;
+
+    const lockWrap = add(regStrip, "label");
+    lockWrap.className = "ide-play-check";
+    const lockCb = add(lockWrap, "input");
+    lockCb.type = "checkbox";
+    lockCb.setAttribute("data-role", "play-lockstep-toggle");
+    add(lockWrap, "span", "Lockstep");
+    const lockBadge = add(regStrip, "span", "Checking…");
+    lockBadge.className = "ide-play-badge";
+    lockBadge.setAttribute("data-role", "play-lockstep-badge");
+
+    const pairInput = add(regStrip, "input");
+    pairInput.type = "text";
+    pairInput.placeholder = "pair_slot";
+    pairInput.setAttribute("aria-label", "Paired checkpoint slot");
+    pairInput.setAttribute("data-role", "play-pair-slot");
+
+    const applyRegions = () => {
+      const sa = findSource(sourceKeyA);
+      const sb = findSource(sourceKeyB);
+      const muteA = audioMode !== "a";
+      const muteB = audioMode !== "b";
+      if (frameA) frameA.src = sa ? sa.embedUrl(muteA) : "about:blank";
+      if (frameB) frameB.src = sb ? sb.embedUrl(muteB) : "about:blank";
+      if (headingA) headingA.textContent = sa ? sa.label + (muteA ? " (muted)" : "") : "Region A";
+      if (headingB) headingB.textContent = sb ? sb.label + (muteB ? " (muted)" : "") : "Region B";
+    };
+    selA.onchange = () => {
+      sourceKeyA = selA.value;
+      applyRegions();
+    };
+    selB.onchange = () => {
+      sourceKeyB = selB.value;
+      applyRegions();
+    };
+    audioSel.onchange = () => {
+      audioMode = audioSel.value;
+      applyRegions();
+    };
+    lockCb.onchange = async () => {
+      const next = Boolean(lockCb.checked);
+      lockstepEnabled = next;
+      const sa = findSource(sourceKeyA);
+      const sb = findSource(sourceKeyB);
+      if (
+        serverLockstepSupported &&
+        sa?.kind === "region" &&
+        sb?.kind === "region" &&
+        sa.sylphMode === "shared" &&
+        sb.sylphMode === "shared"
+      ) {
+        try {
+          const r = await ctx.post("/api/sylph/lockstep", {
+            enabled: next,
+            members: [sa.sylphRegion, sb.sylphRegion],
+            broadcast_input: next,
+          });
+          if (r?.supported === false) {
+            serverLockstepSupported = false;
+            lockBadge.textContent = next ? "Mirror" : "Off";
+          } else {
+            lockBadge.textContent = next ? "Server Lockstep" : "Off";
+          }
+          message.textContent = next ? "Lockstep enabled" : "Lockstep disabled";
+          return;
+        } catch (e) {
+          message.textContent = e.message;
+        }
+      }
+      lockBadge.textContent = next ? "Mirror" : "Off";
+      message.textContent = next
+        ? "Client-side lockstep mirroring enabled (use A/B Compare for mirrored input)"
+        : "Lockstep disabled";
+    };
+
+    button(regStrip, "Save Pair", async () => {
+      const r = await saveOrLoadPair({
+        post: (u, p) => ctx.post(u, p),
+        op: "save",
+        slot: pairInput.value,
+        sourceA: findSource(sourceKeyA),
+        sourceB: findSource(sourceKeyB),
+        serverSupported: serverLockstepSupported && Boolean(s.safe_sylph_tools?.includes("sylph_lockstep")),
+      });
+      return `Saved pair "${r.slot}" (${r.mode})`;
+    });
+    button(regStrip, "Load Pair", async () => {
+      const r = await saveOrLoadPair({
+        post: (u, p) => ctx.post(u, p),
+        op: "load",
+        slot: pairInput.value,
+        sourceA: findSource(sourceKeyA),
+        sourceB: findSource(sourceKeyB),
+        serverSupported: serverLockstepSupported && Boolean(s.safe_sylph_tools?.includes("sylph_lockstep")),
+      });
+      syncFrame("a");
+      syncFrame("b");
+      return `Loaded pair "${r.slot}" (${r.mode})`;
+    });
+    button(regStrip, "Diff Screen", async () => {
+      if (!s.safe_sylph_tools?.includes("sylph_lockstep")) {
+        throw new Error("sylph_lockstep tool is not enabled");
+      }
+      const r = await ctx.post("/api/sylph/tool", {
+        tool: "sylph_lockstep",
+        args: { op: "diff", mode: "screen" },
+      });
+      const text = formatLockstepDiff(r);
+      lockBadge.textContent = text;
+      return text;
+    });
+
+    ctx
+      .get("/api/sylph/lockstep")
+      .then((ls) => {
+        if (closed) return;
+        serverLockstepSupported = Boolean(ls && ls.supported !== false && ls.ok !== false);
+        if (serverLockstepSupported && ls.enabled) {
+          lockstepEnabled = true;
+          lockCb.checked = true;
+          lockBadge.textContent = "Server Lockstep";
+        } else {
+          lockBadge.textContent = serverLockstepSupported ? "Ready" : "Mirror";
+        }
+      })
+      .catch(() => {
+        if (!closed) {
+          serverLockstepSupported = false;
+          lockBadge.textContent = "Mirror";
+        }
+      });
+  }
   const romStrip = add(controls, "div");
   romStrip.className = "ide-play-rom-strip";
   const romTitle = add(romStrip, "span", "ROM");

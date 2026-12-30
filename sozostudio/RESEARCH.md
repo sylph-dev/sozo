@@ -40,6 +40,8 @@ Providers can publish an array of these objects as `research` on each resource i
 
 Use `GET /api/research` for `{version:1, rom, revision, entries}` (saved records only). Send `POST /api/research` with `{revision, entry}` to insert or replace, or `{revision, delete: id}` to remove. Both return the next snapshot. All Research POSTs require `Content-Type: application/json` and at most 1 MiB. Send only the documented fields. On HTTP 409, reload the current snapshot and reconcile changes with your draft; do not retry blindly with the new revision.
 
+In multi-region workspaces, append `?region=<id>` to `/api/research` and `/api/research/{coverage,inspect,watch,experiment}` to target a secondary region's ROM, Sylph target, and per-region notebook (omitting `region` or naming the primary region keeps single-ROM behavior). Open the **Regions** tool tab to inspect declared/loaded regions, pin SHA-256 hashes, manage cross-region imports in `ir/kintsugi/localization.json`, and run bounded ROM byte diffs.
+
 Storage is `<project>/.sozo/research/<SHA-256 of UTF-8 rom identity>.json`. The identity is the lowercase SHA-256 of the base ROM excluding a 512-byte copier header, or `project:` plus a digest of the absolute project path without a base ROM. Moving a ROM-less project changes that identity. Storage is capped at 16 MiB. It includes `generation` instead of `revision`; the opaque revision covers generation and content. Writers lock a sibling file, reread and validate, and atomically rename a temporary file in the same directory. Corrupt records, unsupported versions and ROM mismatches are not silently reset. Preserve the original and repair or restore a backup before saving.
 
 ## Scoped emulator operations

@@ -59,6 +59,54 @@ share a hostname with an untrusted service.
   - `sylph_state`: allows only named `save`/`list`/`load`/`delete`/`info` slots (`isSafeSegment`, no arbitrary filesystem import/export paths).
   - `sylph_sim`: enforces non-committing replay via `SAFE_SYLPH_SIM_ARGS` allowlist (`commit` must be omitted or `"none"`; rejects `auto_commit`, `commit_handle`, `commit_best`, `commit_index`, etc. with `403`).
   - `sylph_reload_rom`: allows omitted/blank `path` (reload current ROM from disk) or paths inside `buildDir` / equal to `baseRomPath`, and validates `mode` (`keep_state`, `load_state`, `cold_boot`) and safe named `slot`.
+  - `sylph_lockstep`: allows `status`, `regions`, `configure`, `step`, `save_pair`, `load_pair`, `list_pairs`, `delete_pair`, and `diff` (`screen|wram|rom|symbols`), rejecting `path`/`file` keys and unsafe slot identifiers.
+- **`/api/regions*`, `/api/sylph-region/{id}/*`, `/embed/sylph-region/{id}/*`, `/api/sylph/lockstep`, `/api/sylph/regions`** — Multi-region localization metadata, bounded ROM read/diff (`1..65536` bytes), cross-region import verification, and per-region Sylph proxy/embed routes (details below).
+
+## Multi-Region & Localization Projects
+
+Studio supports clean-room, multi-ROM localization workflows while keeping single-ROM projects completely unchanged. Region IDs are lowercase slugs matching `^[a-z0-9][a-z0-9_-]{0,31}$` (default primary: `main`; `imports`, `all`, and `lockstep` are reserved).
+
+### CLI flags & local overrides
+```bash
+sozostudio --project /path/to/project \
+  --region us --rom /path/to/region_a.sfc \
+  --region-rom jp=/path/to/region_b.sfc \
+  --region-sylph-region jp=jp \
+  --region-project jp=/path/to/region_b_project \
+  --sylph-url http://127.0.0.1:9999 \
+  --sylph-password <password>
+```
+- `--region <id>` — names the primary region (default `main`).
+- `--region-rom <id>=<path>` — repeatable; binds an additional local BYOR ROM image.
+- `--region-sylph-url <id>=<url|none>` — repeatable; binds a dedicated Sylph Web base URL for `<id>` instead of sharing `--sylph-url` (`none` clears a local override).
+- `--region-sylph-region <id>=<sylphRegionId>` — repeatable; maps `<id>` to a Sylph region ID on the shared `--sylph-url` (defaults to `<id>`).
+- `--region-project <id>=<dir>` — repeatable; binds an optional secondary lifted project directory for read-only resource and palette inspection (`?region=<id>`).
+
+Optional machine-local defaults can be stored in the git-ignored `<project>/.sozo/local-regions.json` (`schema: "sozo-local-regions/1"`, optional `primary_region`, and `regions.<id>.{rom, sylph_url, sylph_region, project_dir}`; relative paths resolve against `<project>`). Explicit CLI flags always take precedence.
+
+### Trackable BYOR manifest (`ir/kintsugi/localization.json`)
+Created only on write; projects without it behave identically to before. Stores strictly zero filesystem paths and zero ROM bytes (unknown keys are rejected):
+- `schema`: `"sozo-localization/1"`
+- `primary_region`: primary region slug
+- `regions`: `[{id, label, role, expected_sha256?, size_bytes?, mapper?, notes?}]`
+- `imports`: `[{id, target_resource, source_region, kind, source_resource?, source_span?, mode?, notes?}]` where `kind` is `asset|code|palette|text|map|sprite|audio|raw`, `mode` is `reference|overlay|patch` (default `reference`), and `source_span` accepts `"0xSTART..0xEND"` (inclusive), `"0xSTART+0xLEN"`, or `{"offset": ..., "length": ...}` (mutually exclusive with `source_resource`).
+
+### REST endpoints & proxy routing
+All state-changing routes inherit `StudioAuth` (`Host`/`Origin`/`Sec-Fetch-Site` and session cookie checks) and bounded JSON body reads. Region JSON responses never expose host filesystem paths (`rom_name` carries the basename only).
+- `GET /api/regions` — merged declared/bound region statuses (also echoed compactly as `primary_region`, `multi_region`, and `regions` on `GET /api/status`) plus `imports_count`.
+- `PUT /api/regions/{id}` / `DELETE /api/regions/{id}` — create/update metadata (pass `"capture_sha256": true` to pin the loaded local ROM's headerless SHA-256, size, and mapper) or remove a non-primary declared region.
+- `GET /api/regions/{id}/read?offset=0x...&length=...` — bounded (`1..65536` bytes) read-only slice returning `hex`, `base64`, and `sha256`.
+- `GET /api/regions/{id}/diff?other=<id2>&offset=0x...&other_offset=0x...&length=...[&limit=...]` — bounded (`1..65536` bytes) byte diff returning `diff_count`, `truncated`, and `diffs`.
+- `GET /api/regions/imports`, `POST /api/regions/imports`, `DELETE /api/regions/imports/{id}`, `POST /api/regions/imports/resolve` — manage and verify imports (returns `{id, ok, status, bytes, sha256?, error?}` metadata only, never raw ROM blobs).
+- `/api/sylph-region/{id}/*` & `/embed/sylph-region/{id}/*` — routes to a dedicated `--region-sylph-url` when set, otherwise forwards to the shared `--sylph-url` enforcing `?region=<sylphRegion>` and injecting `"region"` into `POST /api/tool` JSON bodies (with `SAFE_SYLPH_TOOLS` enforcement, HTML path rewriting, and `X-Accel-Buffering: no` + `Cache-Control: no-store` on `/events` and `/api/play/stream`).
+- `GET/POST /api/sylph/lockstep` & `GET /api/sylph/regions` — proxies to the primary Sylph server and degrades gracefully to `{ok: false, supported: false, ...}` when Sylph is offline or predates multi-ROM support.
+- `?region=<id>` on `/api/ide/*`, `/api/palettes/*`, and `/api/research/*` — reads from the bound secondary project directory (read-only) or targets that region's ROM and Sylph stream; returns `404` JSON instead of silently falling back to the primary region when an explicitly requested secondary region has no bound project directory.
+
+### Plugin SPI
+`SozoStudioServer.Config` remains source-compatible with its 11-, 14-, and 16-argument constructors and adds `RegionBinding`, `primaryRegion()`, `regions()`, `regionIds()`, `regionBinding(id)`, `regionRomPath(id)`, and `hasMultipleRegions()`. `CoreStudioHost` exposes `LocalizationStore` and `CrossRegionResolver` (with headerless ROM slicing and strict `ProjectPaths` / symlink-escape confinement), and `StudioSession` adds optional default hooks `attachRegions(RegionContext)` and `supportsRegionIde()`.
+
+### Lockstep UI
+Single-ROM workspaces hide all extra multi-region controls (leaving a brief hint inside **Analysis → Regions**). When multiple regions are present, the IDE adds a compact top-bar **Region** selector (collapsing its text label below `1400px`), **Analysis → Regions** (region table with SHA-256 capture, cross-region imports table with **Verify All**, and quick ROM byte diff), and **A/B Compare** / **Play & Tests** controls for Region A/B pickers, **Lockstep** (using `POST /api/sylph/lockstep` on shared multi-ROM Sylph and `postMessage` input mirroring for dedicated servers), audio source (`A` / `B` / `Mute`), paired checkpoints (`Save Pair` / `Load Pair`), and **Diff Screen**.
 
 ### Workspace modules
 - **Workbench (`shell.js`)**: Keyboard-accessible folder Explorer, kind filters, open tabs with dirty dot + discard confirmation + `beforeunload` guard, Back/Forward navigation history (`Alt+Left`/`Alt+Right`), contextual `?` Help popovers, bidirectional Outbound Refs & computed Inbound Backlinks with `:line` jumps, built-in Palette Lab, Live A/B Compare (with 3-way `Both` / `A only` / `B only` input routing and compact ROM Reload / Swap controls), and embedded `/classic/`.
