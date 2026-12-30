@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -81,7 +82,50 @@ public final class SozoStudioServer implements AutoCloseable {
       String password,
       String publicOrigin,
       String primaryRegion,
-      Map<String, RegionBinding> regions) {
+      Map<String, RegionBinding> regions,
+      PluginReloadConfig pluginReload) {
+
+    /** Backward-compatible 18-argument configuration without plugin hot-reload. */
+    public Config(
+        Path projectDir,
+        Path kintsugiDir,
+        Path mapsDir,
+        Path spritesDir,
+        Path modsDir,
+        Path buildDir,
+        Path namesPath,
+        Path baseRomPath,
+        String host,
+        int port,
+        String sylphUrl,
+        String gameId,
+        String sylphCompareUrl,
+        String sylphPassword,
+        String password,
+        String publicOrigin,
+        String primaryRegion,
+        Map<String, RegionBinding> regions) {
+      this(
+          projectDir,
+          kintsugiDir,
+          mapsDir,
+          spritesDir,
+          modsDir,
+          buildDir,
+          namesPath,
+          baseRomPath,
+          host,
+          port,
+          sylphUrl,
+          gameId,
+          sylphCompareUrl,
+          sylphPassword,
+          password,
+          publicOrigin,
+          primaryRegion,
+          regions,
+          PluginReloadConfig.DISABLED);
+    }
 
     /** Backward-compatible 16-argument single-region configuration. */
     public Config(
@@ -143,6 +187,8 @@ public final class SozoStudioServer implements AutoCloseable {
           + primaryRegion
           + ", regionCount="
           + regionIds().size()
+          + ", pluginHotReload="
+          + pluginReload.isHotReloadEnabled()
           + "]";
     }
 
@@ -230,6 +276,7 @@ public final class SozoStudioServer implements AutoCloseable {
         }
         regions = Collections.unmodifiableMap(copy);
       }
+      pluginReload = pluginReload != null ? pluginReload : PluginReloadConfig.DISABLED;
     }
 
     static String normalizeHttpUrl(String raw, String field) {
@@ -353,49 +400,49 @@ public final class SozoStudioServer implements AutoCloseable {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir, namesPath, baseRomPath,
           host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword, newPassword, publicOrigin,
-          primaryRegion, regions);
+          primaryRegion, regions, pluginReload);
     }
 
     public Config withPort(int newPort) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, baseRomPath, host, newPort, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
-          password, publicOrigin, primaryRegion, regions);
+          password, publicOrigin, primaryRegion, regions, pluginReload);
     }
 
     public Config withSylphUrl(String newSylphUrl) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, baseRomPath, host, port, newSylphUrl, gameId, sylphCompareUrl, sylphPassword,
-          password, publicOrigin, primaryRegion, regions);
+          password, publicOrigin, primaryRegion, regions, pluginReload);
     }
 
     public Config withSylphCompareUrl(String newCompareUrl) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, baseRomPath, host, port, sylphUrl, gameId, newCompareUrl, sylphPassword,
-          password, publicOrigin, primaryRegion, regions);
+          password, publicOrigin, primaryRegion, regions, pluginReload);
     }
 
     public Config withSylphPassword(String newPassword) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, newPassword,
-          password, publicOrigin, primaryRegion, regions);
+          password, publicOrigin, primaryRegion, regions, pluginReload);
     }
 
     public Config withGameId(String newGameId) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, baseRomPath, host, port, sylphUrl, newGameId, sylphCompareUrl, sylphPassword,
-          password, publicOrigin, primaryRegion, regions);
+          password, publicOrigin, primaryRegion, regions, pluginReload);
     }
 
     public Config withNamesPath(Path newNamesPath) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           newNamesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
-          password, publicOrigin, primaryRegion, regions);
+          password, publicOrigin, primaryRegion, regions, pluginReload);
     }
 
     public Config withBaseRomPath(Path newBaseRomPath) {
@@ -416,28 +463,59 @@ public final class SozoStudioServer implements AutoCloseable {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, newBaseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
-          password, publicOrigin, primaryRegion, updatedRegions);
+          password, publicOrigin, primaryRegion, updatedRegions, pluginReload);
     }
 
     public Config withKintsugiDir(Path newKintsugiDir) {
       return new Config(
           projectDir, newKintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
-          password, publicOrigin, primaryRegion, regions);
+          password, publicOrigin, primaryRegion, regions, pluginReload);
     }
 
     public Config withPrimaryRegion(String newPrimaryRegion) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
-          password, publicOrigin, newPrimaryRegion, regions);
+          password, publicOrigin, newPrimaryRegion, regions, pluginReload);
     }
 
     public Config withRegions(Map<String, RegionBinding> newRegions) {
       return new Config(
           projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
           namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
-          password, publicOrigin, primaryRegion, newRegions);
+          password, publicOrigin, primaryRegion, newRegions, pluginReload);
+    }
+
+    public Config withPluginReload(PluginReloadConfig newPluginReload) {
+      return new Config(
+          projectDir, kintsugiDir, mapsDir, spritesDir, modsDir, buildDir,
+          namesPath, baseRomPath, host, port, sylphUrl, gameId, sylphCompareUrl, sylphPassword,
+          password, publicOrigin, primaryRegion, regions, newPluginReload);
+    }
+
+    public Config withPluginClasspath(List<Path> newClasspath) {
+      return withPluginReload(pluginReload.withClasspath(newClasspath));
+    }
+
+    public Config withPluginClass(String newPluginClass) {
+      return withPluginReload(pluginReload.withPluginClass(newPluginClass));
+    }
+
+    public Config withPluginWebDir(Path newWebDir) {
+      return withPluginReload(pluginReload.withWebDir(newWebDir));
+    }
+
+    public Config withWatchPlugin(boolean newWatch) {
+      return withPluginReload(pluginReload.withWatch(newWatch));
+    }
+
+    public Config withWatchIntervalMs(long newWatchIntervalMs) {
+      return withPluginReload(pluginReload.withWatchIntervalMs(newWatchIntervalMs));
+    }
+
+    public Config withPluginParentPackages(List<String> newExtraParentPackages) {
+      return withPluginReload(pluginReload.withExtraParentPackages(newExtraParentPackages));
     }
   }
 
@@ -455,10 +533,16 @@ public final class SozoStudioServer implements AutoCloseable {
     if (!bindAddr.getAddress().isLoopbackAddress() && config.publicOrigin() == null) {
       throw new IOException("Non-loopback Studio requires --password and --public-origin");
     }
-    this.host = new CoreStudioHost(config, pluginOverride);
-    this.auth = new StudioAuth(config);
-    this.api = new StudioApiHandlers(host, auth);
-    this.server = HttpServer.create(bindAddr, 0);
+    CoreStudioHost createdHost = new CoreStudioHost(config, pluginOverride);
+    try {
+      this.host = createdHost;
+      this.auth = new StudioAuth(config);
+      this.api = new StudioApiHandlers(host, auth);
+      this.server = HttpServer.create(bindAddr, 0);
+    } catch (Throwable t) {
+      createdHost.close();
+      throw t;
+    }
     AtomicInteger tid = new AtomicInteger(1);
     this.executor =
         Executors.newCachedThreadPool(
@@ -475,18 +559,30 @@ public final class SozoStudioServer implements AutoCloseable {
     return host == null || host.isBlank() || "*".equals(host) || "0.0.0.0".equals(host) || "::".equals(host);
   }
 
-  public void start() {
+  public synchronized void start() {
     if (!started && !stopped) {
       started = true;
+      host.startPluginWatcher();
       server.start();
     }
   }
 
   public void stop() {
-    if (!stopped) {
+    synchronized (this) {
+      if (stopped) {
+        return;
+      }
       stopped = true;
-      server.stop(0);
-      executor.shutdownNow();
+    }
+    try {
+      host.stopPluginWatcher();
+    } finally {
+      try {
+        server.stop(0);
+        executor.shutdownNow();
+      } finally {
+        host.close();
+      }
     }
   }
 
@@ -554,16 +650,68 @@ public final class SozoStudioServer implements AutoCloseable {
   }
 
   private void handlePluginResource(HttpExchange exchange, String fileName) throws IOException {
+    String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+    if (!"GET".equals(method) && !"HEAD".equals(method)) {
+      exchange.getResponseHeaders().set("Allow", "GET, HEAD");
+      StudioHttpUtil.sendError(exchange, 405, "Method not allowed: " + method);
+      return;
+    }
+    if (fileName == null || hasPluginPathTraversal(fileName)) {
+      StudioHttpUtil.sendError(exchange, 404, "Not found");
+      return;
+    }
     if (!StudioHttpUtil.isSafeSegment(fileName)) {
       StudioHttpUtil.sendError(exchange, 404, "Not found: /plugin/" + fileName);
       return;
     }
-    Optional<byte[]> bytes = host.studioPlugin().loadWebResource(fileName);
+    Path webDir = config.pluginReload().webDir();
+    if (webDir != null && Files.isDirectory(webDir)) {
+      Path realRoot = webDir.toRealPath();
+      Path candidate = webDir.resolve(fileName).normalize();
+      if (!candidate.startsWith(webDir) || candidate.equals(webDir)) {
+        StudioHttpUtil.sendError(exchange, 403, "Forbidden plugin resource path");
+        return;
+      }
+      if (Files.exists(candidate)) {
+        Path realCandidate = candidate.toRealPath();
+        if (!realCandidate.startsWith(realRoot) || realCandidate.equals(realRoot)) {
+          StudioHttpUtil.sendError(exchange, 403, "Forbidden plugin resource path");
+          return;
+        }
+        if (Files.isRegularFile(realCandidate)) {
+          byte[] diskBytes = Files.readAllBytes(realCandidate);
+          exchange.getResponseHeaders().set("Cache-Control", "no-store");
+          exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+          StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(fileName), diskBytes);
+          return;
+        }
+      } else if (Files.isSymbolicLink(candidate)) {
+        StudioHttpUtil.sendError(exchange, 403, "Forbidden plugin resource path");
+        return;
+      }
+    }
+    Optional<byte[]> bytes;
+    try (ReloadablePluginSlot.Lease lease = host.acquirePluginLease()) {
+      bytes = lease.plugin().loadWebResource(fileName);
+    }
     if (bytes.isEmpty()) {
       StudioHttpUtil.sendError(exchange, 404, "Plugin resource not found: " + fileName);
       return;
     }
+    exchange.getResponseHeaders().set("Cache-Control", "no-store");
+    exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
     StudioHttpUtil.sendBytes(exchange, 200, contentTypeFor(fileName), bytes.get());
+  }
+
+  private static boolean hasPluginPathTraversal(String fileName) {
+    if (fileName.contains("..") || fileName.indexOf('\0') >= 0 || fileName.indexOf('\\') >= 0) {
+      return true;
+    }
+    String lower = fileName.toLowerCase(Locale.ROOT);
+    return lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00");
   }
 
   private void handleStatic(HttpExchange exchange, String rawPath) throws IOException {
@@ -594,7 +742,10 @@ public final class SozoStudioServer implements AutoCloseable {
     String classicFile = CLASSIC_FILES.get(rawPath);
     if (classicFile != null) {
       byte[] bytes;
-      Optional<byte[]> pluginOverride = host.studioPlugin().loadWebResource(classicFile);
+      Optional<byte[]> pluginOverride;
+      try (ReloadablePluginSlot.Lease lease = host.acquirePluginLease()) {
+        pluginOverride = lease.plugin().loadWebResource(classicFile);
+      }
       if (pluginOverride.isPresent()) {
         bytes = pluginOverride.get();
       } else {
@@ -648,9 +799,14 @@ public final class SozoStudioServer implements AutoCloseable {
   private static String contentTypeFor(String fileName) {
     if (fileName.endsWith(".html")) return "text/html; charset=utf-8";
     if (fileName.endsWith(".css")) return "text/css; charset=utf-8";
-    if (fileName.endsWith(".js")) return "application/javascript; charset=utf-8";
+    if (fileName.endsWith(".js") || fileName.endsWith(".mjs")) {
+      return "application/javascript; charset=utf-8";
+    }
+    if (fileName.endsWith(".txt")) return "text/plain; charset=utf-8";
+    if (fileName.endsWith(".svg")) return "image/svg+xml";
     if (fileName.endsWith(".png")) return "image/png";
     if (fileName.endsWith(".json")) return "application/json; charset=utf-8";
+    if (fileName.endsWith(".wasm")) return "application/wasm";
     return "application/octet-stream";
   }
 }

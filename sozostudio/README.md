@@ -103,7 +103,40 @@ All state-changing routes inherit `StudioAuth` (`Host`/`Origin`/`Sec-Fetch-Site`
 - `?region=<id>` on `/api/ide/*`, `/api/palettes/*`, and `/api/research/*` — reads from the bound secondary project directory (read-only) or targets that region's ROM and Sylph stream; returns `404` JSON instead of silently falling back to the primary region when an explicitly requested secondary region has no bound project directory.
 
 ### Plugin SPI
-`SozoStudioServer.Config` remains source-compatible with its 11-, 14-, and 16-argument constructors and adds `RegionBinding`, `primaryRegion()`, `regions()`, `regionIds()`, `regionBinding(id)`, `regionRomPath(id)`, and `hasMultipleRegions()`. `CoreStudioHost` exposes `LocalizationStore` and `CrossRegionResolver` (with headerless ROM slicing and strict `ProjectPaths` / symlink-escape confinement), and `StudioSession` adds optional default hooks `attachRegions(RegionContext)` and `supportsRegionIde()`.
+`SozoStudioServer.Config` remains source-compatible with its 11-, 14-, 16-, and 18-argument constructors and adds `RegionBinding`, `primaryRegion()`, `regions()`, `regionIds()`, `regionBinding(id)`, `regionRomPath(id)`, `hasMultipleRegions()`, and `PluginReloadConfig` (`pluginReload()`). `CoreStudioHost` exposes `LocalizationStore` and `CrossRegionResolver` (with headerless ROM slicing and strict `ProjectPaths` / symlink-escape confinement), and `StudioSession` extends `AutoCloseable` with optional default hooks `attachRegions(RegionContext)`, `supportsRegionIde()`, and `close()`.
+
+## Plugin Hot-Reload & Live Web Overrides
+
+Development-time hot-reload is **off by default** and activates only when `--plugin-classpath` (or `-Dsozo.pluginClasspath`) is configured. Each reload loads the plugin into a fresh, parallel-capable `ChildFirstPluginClassLoader` (copying `.jar`/`.zip` entries into a per-generation temp directory so Gradle overwrites never corrupt open archives; directory entries are read directly), atomically swaps the active generation while draining in-flight requests (up to 5 s), and rolls back automatically on any `Throwable` without restarting the HTTP server, dropping the Sylph proxy, or invalidating active login cookies.
+
+### CLI flags & system properties
+```bash
+# Pair with continuous Gradle builds in another terminal:
+#   ./gradlew -t :jar      (when pointing at build/libs/*.jar)
+#   ./gradlew -t :classes  (when pointing at build/classes/java/main:build/resources/main)
+sozostudio --project /path/to/project \
+  --plugin-classpath /path/to/sample-plugin/build/libs/sample-plugin.jar \
+  --plugin-web-dir /path/to/sample-plugin/src/main/resources/sozo/sample/web \
+  --watch-plugin --watch-interval-ms 500
+```
+- `--plugin-classpath <entries>` — repeatable; platform path-separator-delimited (`:` on Unix, `;` on Windows) JAR/ZIP or directory entries (default fallback: `-Dsozo.pluginClasspath`).
+- `--plugin-class <fqcn>` — optional `SozoStudioPlugin` implementation class name (default: `ServiceLoader` discovery inside the plugin classpath, or the `pluginOverride` class when constructed programmatically; fallback: `-Dsozo.pluginClass`).
+- `--plugin-parent-packages <pkgs>` — repeatable; comma-separated additional package prefixes delegated parent-first (e.g. `com.example.shared.*`).
+- `--plugin-web-dir <dir>` — optional on-disk directory checked before the plugin classloader for `/plugin/*` and `/classic/plugin/*` requests (works standalone or alongside `--plugin-classpath`; fallback: `-Dsozo.pluginWebDir`). Strictly symlink-confined via `toRealPath()`, rejects traversal and NUL/encoded separators, and emits `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- `--watch-plugin` — runs a daemon metadata poller over `--plugin-classpath` and reloads after a `400 ms` quiet window once files finish changing (requires `--plugin-classpath`).
+- `--watch-interval-ms <ms>` — poll interval in milliseconds (default `500`, clamped to `100..60000`).
+
+### Control endpoints
+Both routes sit behind `StudioAuth` (session cookie + same-origin/CSRF checks) and return **`404`** when hot-reload is disabled:
+- `GET /api/dev/plugin` — returns `{enabled, generation, plugin_class, loaded_at, watching, web_dir_enabled, classpath_entries_count, last_reload_ms, reload_count, last_error}` (never exposes raw host filesystem paths).
+- `POST /api/dev/plugin/reload` — triggers a serialized reload and returns `200` `{ok: true, generation, elapsed_ms, plugin_class}` or `500` `{ok: false, generation, error}` (sanitized) while keeping the previous generation live.
+
+### Parent-first SPI boundary
+`ChildFirstPluginClassLoader` delegates standard JDK and Sozo core/SPI packages parent-first so SPI interfaces share one defining loader across host and plugin:
+`java.*`, `javax.*`, `jdk.*`, `sun.*`, `com.sun.*`, `org.w3c.dom.*`, `org.xml.sax.*`, `sozo.plugin.*`, `sozo.kintsugi.*`, `sozo.luascript.*`, `sozo.sozomap.*`, `sozo.sozosprite.*`, and `sozo.sozostudio.*` (plus any `--plugin-parent-packages` entries). All other classes and resources resolve child-first before falling back to the parent classloader, so newly built plugin bytecode reloads cleanly even when an older plugin JAR is also present on the JVM application classpath.
+
+### Plugin cleanup contract
+Override `StudioSession.close()` to shut down background threads, executors, file watchers, open archive/file handles, and any static or global references held by your plugin. Studio invokes `close()` after in-flight requests drain (and before closing the old `URLClassLoader` and deleting its temp copy directory) to prevent Metaspace leaks across repeated reloads.
 
 ### Lockstep UI
 Single-ROM workspaces hide all extra multi-region controls (leaving a brief hint inside **Analysis → Regions**). When multiple regions are present, the IDE adds a compact top-bar **Region** selector (collapsing its text label below `1400px`), **Analysis → Regions** (region table with SHA-256 capture, cross-region imports table with **Verify All**, and quick ROM byte diff), and **A/B Compare** / **Play & Tests** controls for Region A/B pickers, **Lockstep** (using `POST /api/sylph/lockstep` on shared multi-ROM Sylph and `postMessage` input mirroring for dedicated servers), audio source (`A` / `B` / `Mute`), paired checkpoints (`Save Pair` / `Load Pair`), and **Diff Screen**.

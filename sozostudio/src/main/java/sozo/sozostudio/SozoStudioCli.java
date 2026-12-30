@@ -6,7 +6,9 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -41,6 +43,9 @@ public final class SozoStudioCli {
           + "                  [--region-sylph-region <id>=<sylphRegionId>]\n"
           + "                  [--region-project <id>=<dir>]\n"
           + "                  [--kintsugi <dir>]\n"
+          + "                  [--plugin-classpath <entries>] [--plugin-class <fqcn>]\n"
+          + "                  [--plugin-parent-packages <pkgs>] [--plugin-web-dir <dir>]\n"
+          + "                  [--watch-plugin] [--watch-interval-ms <ms>]\n"
           + "\n"
           + "Options:\n"
           + "  --project <dir>                       Sozo mod project root\n"
@@ -60,6 +65,12 @@ public final class SozoStudioCli {
           + "  --region-sylph-region <id>=<sid>      Repeatable: map region <id> to Sylph region <sid> on shared --sylph-url\n"
           + "  --region-project <id>=<dir>           Repeatable: optional secondary lifted project directory for region <id>\n"
           + "  --kintsugi <dir>                      Optional override for ir/kintsugi directory\n"
+          + "  --plugin-classpath <entries>          Repeatable: path-separator-delimited JAR/dir entries for isolated plugin hot-reload (or -Dsozo.pluginClasspath)\n"
+          + "  --plugin-class <fqcn>                 Optional SozoStudioPlugin FQCN when hot-reloading (default: ServiceLoader discovery; or -Dsozo.pluginClass)\n"
+          + "  --plugin-parent-packages <pkgs>       Repeatable: comma-separated extra parent-first package prefixes for plugin hot-reload\n"
+          + "  --plugin-web-dir <dir>                Optional directory overriding /plugin/* assets live from disk (or -Dsozo.pluginWebDir)\n"
+          + "  --watch-plugin                        Watch --plugin-classpath and auto-reload after changes settle (400 ms debounce)\n"
+          + "  --watch-interval-ms <ms>              Plugin watcher poll interval in ms (default: 500, clamped to 100..60000)\n"
           + "  -v, --version                         Print version and exit\n"
           + "  -h, --help                            Print this help and exit\n"
           + "\n"
@@ -115,6 +126,32 @@ public final class SozoStudioCli {
     String gameId = (defaultGameId == null || defaultGameId.isBlank()) ? "auto" : defaultGameId;
     String cliPrimaryRegion = null;
     Map<String, MutableRegion> cliRegions = new LinkedHashMap<>();
+    List<Path> pluginClasspath = new ArrayList<>();
+    boolean cliPluginClasspathSet = false;
+    String propPluginClasspath = System.getProperty("sozo.pluginClasspath");
+    if (propPluginClasspath != null && !propPluginClasspath.isBlank()) {
+      try {
+        pluginClasspath.addAll(PluginReloadConfig.parseClasspath(propPluginClasspath));
+      } catch (IllegalArgumentException e) {
+        throw new UsageException("Invalid sozo.pluginClasspath system property: " + e.getMessage());
+      }
+    }
+    String pluginClass = System.getProperty("sozo.pluginClass");
+    if (pluginClass != null && pluginClass.isBlank()) {
+      pluginClass = null;
+    }
+    Path pluginWebDir = null;
+    String propPluginWebDir = System.getProperty("sozo.pluginWebDir");
+    if (propPluginWebDir != null && !propPluginWebDir.isBlank()) {
+      try {
+        pluginWebDir = Paths.get(propPluginWebDir.trim());
+      } catch (IllegalArgumentException e) {
+        throw new UsageException("Invalid sozo.pluginWebDir system property: " + e.getMessage());
+      }
+    }
+    List<String> pluginParentPackages = new ArrayList<>();
+    boolean watchPlugin = false;
+    long watchIntervalMs = PluginReloadConfig.DEFAULT_WATCH_INTERVAL_MS;
 
     for (int i = 0; i < args.length; i++) {
       String a = args[i];
@@ -141,6 +178,57 @@ public final class SozoStudioCli {
         case "--password" -> password = nextArg(args, ++i, a);
         case "--public-origin" -> publicOrigin = nextArg(args, ++i, a);
         case "--sylph-password" -> sylphPassword = nextArg(args, ++i, a);
+        case "--plugin-classpath" -> {
+          String raw = nextArg(args, ++i, a);
+          List<Path> parsed;
+          try {
+            parsed = PluginReloadConfig.parseClasspath(raw);
+          } catch (IllegalArgumentException e) {
+            throw new UsageException("Invalid --plugin-classpath value: " + e.getMessage());
+          }
+          if (parsed.isEmpty()) {
+            throw new UsageException("--plugin-classpath requires at least one entry");
+          }
+          if (!cliPluginClasspathSet) {
+            pluginClasspath.clear();
+            cliPluginClasspathSet = true;
+          }
+          pluginClasspath.addAll(parsed);
+        }
+        case "--plugin-class" -> pluginClass = nextArg(args, ++i, a);
+        case "--plugin-parent-packages" -> {
+          String raw = nextArg(args, ++i, a);
+          try {
+            pluginParentPackages.addAll(PluginReloadConfig.parsePackageList(raw));
+          } catch (IllegalArgumentException e) {
+            throw new UsageException("Invalid --plugin-parent-packages value: " + e.getMessage());
+          }
+        }
+        case "--plugin-web-dir" -> {
+          String raw = nextArg(args, ++i, a).trim();
+          if (raw.isEmpty()) {
+            throw new UsageException("--plugin-web-dir requires a non-empty directory");
+          }
+          try {
+            pluginWebDir = Paths.get(raw);
+          } catch (IllegalArgumentException e) {
+            throw new UsageException("Invalid --plugin-web-dir value: " + e.getMessage());
+          }
+        }
+        case "--watch-plugin" -> watchPlugin = true;
+        case "--watch-interval-ms" -> {
+          String raw = nextArg(args, ++i, a);
+          long parsed;
+          try {
+            parsed = Long.parseLong(raw.trim());
+          } catch (NumberFormatException e) {
+            throw new UsageException("Invalid --watch-interval-ms value: " + raw);
+          }
+          if (parsed <= 0L) {
+            throw new UsageException("--watch-interval-ms must be positive, got: " + parsed);
+          }
+          watchIntervalMs = parsed;
+        }
         case "--region" -> {
           String raw = nextArg(args, ++i, a);
           cliPrimaryRegion = validateRegionSlug(raw, a);
@@ -250,11 +338,23 @@ public final class SozoStudioCli {
       primaryMerged.romPath = finalBaseRom;
     }
 
+    if (watchPlugin && pluginClasspath.isEmpty()) {
+      throw new UsageException("--watch-plugin requires --plugin-classpath");
+    }
+
     Map<String, RegionBinding> finalRegions = new LinkedHashMap<>();
     try {
       for (Map.Entry<String, MutableRegion> entry : merged.entrySet()) {
         finalRegions.put(entry.getKey(), entry.getValue().toBinding());
       }
+      PluginReloadConfig pluginReload =
+          new PluginReloadConfig(
+              pluginClasspath,
+              pluginClass,
+              pluginWebDir,
+              watchPlugin,
+              watchIntervalMs,
+              pluginParentPackages);
       return new Config(
           normProject,
           kintsugiDir,
@@ -273,7 +373,8 @@ public final class SozoStudioCli {
           password,
           publicOrigin,
           primaryRegion,
-          finalRegions);
+          finalRegions,
+          pluginReload);
     } catch (IllegalArgumentException e) {
       throw new UsageException(e.getMessage());
     }
@@ -398,16 +499,31 @@ public final class SozoStudioCli {
                   "sozostudio-shutdown"));
       server.start();
       CoreStudioHost host = server.host();
-      out.printf(
-          Locale.ROOT,
-          "%s (%s) listening at %s/%n",
-          host.studioPlugin().studioTitle(),
-          SozoStudioServer.VERSION,
-          server.baseUrl());
-      out.println("  Project  : " + cfg.projectDir());
-      out.println(
-          "  Kintsugi : " + cfg.kintsugiDir() + (host.hasKintsugi() ? " (ok)" : " (missing)"));
-      host.session().printStartupSummary(out);
+      try (ReloadablePluginSlot.Lease lease = host.acquirePluginLease()) {
+        out.printf(
+            Locale.ROOT,
+            "%s (%s) listening at %s/%n",
+            lease.plugin().studioTitle(),
+            SozoStudioServer.VERSION,
+            server.baseUrl());
+        out.println("  Project  : " + cfg.projectDir());
+        out.println(
+            "  Kintsugi : " + cfg.kintsugiDir() + (host.hasKintsugi() ? " (ok)" : " (missing)"));
+        lease.session().printStartupSummary(out);
+      }
+      if (host.pluginReloadSlot().isPresent()) {
+        ReloadablePluginSlot.Status st = host.pluginReloadSlot().get().status();
+        out.printf(
+            Locale.ROOT,
+            "  HotReload: enabled (gen %d, class=%s, entries=%d, watch=%s)%n",
+            st.generation(),
+            st.pluginClass(),
+            st.classpathEntriesCount(),
+            st.watching() ? ("on/" + cfg.pluginReload().watchIntervalMs() + "ms") : "off");
+      }
+      if (cfg.pluginReload().isWebDirEnabled()) {
+        out.println("  Web Dir  : " + cfg.pluginReload().webDir() + " (overrides /plugin/*)");
+      }
       if (cfg.namesPath() != null) {
         out.println("  Names    : " + cfg.namesPath());
       }

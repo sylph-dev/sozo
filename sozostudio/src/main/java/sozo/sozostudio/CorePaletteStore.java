@@ -11,6 +11,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
 import sozo.kintsugi.json.JsonArray;
 import sozo.kintsugi.json.JsonCanonical;
 import sozo.kintsugi.json.JsonObject;
@@ -28,12 +30,17 @@ import sozo.sozostudio.plugin.SozoStudioPlugin.PaletteTarget;
  */
 public final class CorePaletteStore {
   private final Path palettesDir;
-  private final SozoStudioPlugin studioPlugin;
+  private final Supplier<SozoStudioPlugin> studioPluginSupplier;
   private final Object lock = new Object();
 
   public CorePaletteStore(Path kintsugiDir, SozoStudioPlugin studioPlugin) {
+    this(kintsugiDir, () -> Objects.requireNonNull(studioPlugin, "studioPlugin"));
+  }
+
+  CorePaletteStore(Path kintsugiDir, Supplier<SozoStudioPlugin> studioPluginSupplier) {
     this.palettesDir = kintsugiDir.resolve("palettes").toAbsolutePath().normalize();
-    this.studioPlugin = studioPlugin;
+    this.studioPluginSupplier =
+        Objects.requireNonNull(studioPluginSupplier, "studioPluginSupplier");
   }
 
   public record PaletteSummary(
@@ -58,6 +65,10 @@ public final class CorePaletteStore {
       List<List<Integer>> rows) {}
 
   public List<PaletteSummary> listPalettes() throws IOException {
+    return listPalettes(studioPluginSupplier.get());
+  }
+
+  List<PaletteSummary> listPalettes(SozoStudioPlugin studioPlugin) throws IOException {
     synchronized (lock) {
       if (!Files.isDirectory(palettesDir)) {
         return Collections.emptyList();
@@ -111,6 +122,10 @@ public final class CorePaletteStore {
   }
 
   public PaletteData loadPalette(String id) throws IOException {
+    return loadPalette(id, studioPluginSupplier.get());
+  }
+
+  PaletteData loadPalette(String id, SozoStudioPlugin studioPlugin) throws IOException {
     if (!StudioHttpUtil.isSafeSegment(id) || !id.startsWith("pal_")) {
       return null;
     }
@@ -132,7 +147,7 @@ public final class CorePaletteStore {
         }
         rows.add(Collections.unmodifiableList(row));
       }
-      PaletteTarget ft = findFeaturedPalette(id);
+      PaletteTarget ft = findFeaturedPalette(studioPlugin, id);
       return new PaletteData(
           id,
           ft != null ? ft.label() : id,
@@ -146,6 +161,11 @@ public final class CorePaletteStore {
   }
 
   public PaletteData savePalette(String id, List<List<Integer>> newRows) throws IOException {
+    return savePalette(id, newRows, studioPluginSupplier.get());
+  }
+
+  PaletteData savePalette(
+      String id, List<List<Integer>> newRows, SozoStudioPlugin studioPlugin) throws IOException {
     if (!StudioHttpUtil.isSafeSegment(id) || !id.startsWith("pal_")) {
       throw new IllegalArgumentException("Invalid palette id: " + id);
     }
@@ -175,11 +195,11 @@ public final class CorePaletteStore {
               .put("encoding", "bgr555")
               .build();
       JsonCanonical.write(file, out);
-      return loadPalette(id);
+      return loadPalette(id, studioPlugin);
     }
   }
 
-  private PaletteTarget findFeaturedPalette(String id) {
+  private static PaletteTarget findFeaturedPalette(SozoStudioPlugin studioPlugin, String id) {
     for (PaletteTarget pt : studioPlugin.featuredPalettes()) {
       if (pt.id().equals(id)) {
         return pt;

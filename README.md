@@ -31,7 +31,7 @@ Sozo provides reusable binary lifting/repacking infrastructure, canonical map/sp
 Sozo ships **zero** game-specific ROM tables, compression quirks, script dialects, lore seeds, or copyrighted assets. External game plugins extend Sozo cleanly without modifying core modules:
 
 - **ROM & Asset Plugins (`SozoGamePlugin`):** Package a JAR implementing `sozo.plugin.api.SozoGamePlugin` (with `META-INF/services/sozo.plugin.api.SozoGamePlugin`) and load it via `--plugin-dir` or `~/.sozo/plugins/`.
-- **Web Studio Plugins (`SozoStudioPlugin`):** Package a standalone studio module implementing `sozo.sozostudio.plugin.SozoStudioPlugin` to mount custom map/sprite/script editors, REST APIs, and ROM pack hooks onto the core `sozostudio` server.
+- **Web Studio Plugins (`SozoStudioPlugin`):** Package a standalone studio module implementing `sozo.sozostudio.plugin.SozoStudioPlugin` to mount custom map/sprite/script editors, REST APIs, and ROM pack hooks onto the core `sozostudio` server (with optional isolated `URLClassLoader` hot-reload via `--plugin-classpath` / `--watch-plugin` and live `/plugin/*` overrides via `--plugin-web-dir`; see [sozostudio/README.md](sozostudio/README.md#plugin-hot-reload--live-web-overrides)).
 - **Lore & Localization Plugins (`KataribeGamePlugin`):** Place a `<slug>/plugin.py` exporting `create_plugin(kataribe_root)` in `--plugin-dir` to register per-game canon schemas, text extractors, and script attributers.
 
 Keep each title inside a single sibling `<slug>-studio/` workspace (`mods/`, `kataribe/`, `parity/`, optional `android/`/`runtime/`, and `lift-status.json`); see [docs/LIFTING_MILESTONES.md](docs/LIFTING_MILESTONES.md#recommended-per-title-workspace-layout).

@@ -8,6 +8,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import sozo.kintsugi.json.JsonObject;
 import sozo.kintsugi.json.JsonParser;
 import sozo.plugin.api.SozoGamePlugin;
@@ -22,15 +25,20 @@ import sozo.sozostudio.plugin.StudioSession;
  * SozoStudioPluginRegistry}, {@link StudioSession}, {@link CorePaletteStore}, {@link
  * LocalizationStore}, and {@link CrossRegionResolver}.
  */
-public final class CoreStudioHost {
+public final class CoreStudioHost implements AutoCloseable {
+  private static final Logger LOG = Logger.getLogger(CoreStudioHost.class.getName());
+
   private final SozoStudioServer.Config config;
-  private final PluginSnapshot gamePlugin;
-  private final SozoStudioPlugin studioPlugin;
-  private final StudioSession session;
+  private final PluginSnapshot staticGamePlugin;
+  private final SozoStudioPlugin staticStudioPlugin;
+  private final StudioSession staticSession;
+  private final ReloadablePluginSlot.Lease staticLease;
+  private final ReloadablePluginSlot pluginSlot;
   private final CorePaletteStore paletteStore;
   private final LocalizationStore localizationStore;
   private final CrossRegionResolver crossRegionResolver;
   private final RegionContext regionContext;
+  private final AtomicBoolean closed = new AtomicBoolean(false);
 
   /** Detected {@link SozoGamePlugin} and its enabled capabilities. */
   public record PluginSnapshot(
@@ -74,11 +82,6 @@ public final class CoreStudioHost {
 
   CoreStudioHost(SozoStudioServer.Config config, SozoStudioPlugin pluginOverride) throws IOException {
     this.config = Objects.requireNonNull(config, "config");
-    this.gamePlugin = detectActiveGamePlugin(config);
-    this.studioPlugin =
-        pluginOverride != null
-            ? pluginOverride
-            : SozoStudioPluginRegistry.loadDefault().resolve(config.gameId(), gamePlugin.id());
     this.localizationStore = new LocalizationStore(config.kintsugiDir(), config.primaryRegion());
     this.crossRegionResolver = new CrossRegionResolver(config, this.localizationStore);
     this.regionContext =
@@ -124,9 +127,32 @@ public final class CoreStudioHost {
             return crossRegionResolver;
           }
         };
-    this.session = studioPlugin.createSession(config);
-    this.session.attachRegions(this.regionContext);
-    this.paletteStore = new CorePaletteStore(config.kintsugiDir(), studioPlugin);
+
+    PluginReloadConfig reloadCfg = config.pluginReload();
+    if (reloadCfg != null && reloadCfg.isHotReloadEnabled()) {
+      String defaultClass =
+          pluginOverride != null ? pluginOverride.getClass().getName() : null;
+      this.pluginSlot =
+          new ReloadablePluginSlot(reloadCfg, config, this.regionContext, defaultClass);
+      this.staticGamePlugin = null;
+      this.staticStudioPlugin = null;
+      this.staticSession = null;
+      this.staticLease = null;
+    } else {
+      this.pluginSlot = null;
+      this.staticGamePlugin = detectActiveGamePlugin(config);
+      this.staticStudioPlugin =
+          pluginOverride != null
+              ? pluginOverride
+              : SozoStudioPluginRegistry.loadDefault()
+                  .resolve(config.gameId(), this.staticGamePlugin.id());
+      this.staticSession = this.staticStudioPlugin.createSession(config);
+      this.staticSession.attachRegions(this.regionContext);
+      this.staticLease =
+          ReloadablePluginSlot.Lease.unmanaged(
+              this.staticStudioPlugin, this.staticSession, this.staticGamePlugin);
+    }
+    this.paletteStore = new CorePaletteStore(config.kintsugiDir(), this::studioPlugin);
   }
 
   public SozoStudioServer.Config config() {
@@ -134,15 +160,66 @@ public final class CoreStudioHost {
   }
 
   public PluginSnapshot gamePlugin() {
-    return gamePlugin;
+    return pluginSlot != null ? pluginSlot.currentGamePlugin() : staticGamePlugin;
   }
 
   public SozoStudioPlugin studioPlugin() {
-    return studioPlugin;
+    return pluginSlot != null ? pluginSlot.currentPlugin() : staticStudioPlugin;
   }
 
   public StudioSession session() {
-    return session;
+    return pluginSlot != null ? pluginSlot.currentSession() : staticSession;
+  }
+
+  /**
+   * Acquires a pinned {@link ReloadablePluginSlot.Lease} on the active plugin generation. When
+   * hot-reload is disabled, returns a shared no-op lease for the static plugin/session.
+   */
+  public ReloadablePluginSlot.Lease acquirePluginLease() {
+    return pluginSlot != null ? pluginSlot.acquire() : staticLease;
+  }
+
+  /** Returns the active {@link ReloadablePluginSlot} when hot-reload is configured. */
+  public Optional<ReloadablePluginSlot> pluginReloadSlot() {
+    return Optional.ofNullable(pluginSlot);
+  }
+
+  /** Returns {@code true} when plugin hot-reload is enabled for this host. */
+  public boolean isPluginHotReloadEnabled() {
+    return pluginSlot != null;
+  }
+
+  void startPluginWatcher() {
+    if (pluginSlot != null) {
+      pluginSlot.startWatching();
+    }
+  }
+
+  void stopPluginWatcher() {
+    if (pluginSlot != null) {
+      pluginSlot.stopWatching();
+    }
+  }
+
+  @Override
+  public void close() {
+    if (!closed.compareAndSet(false, true)) {
+      return;
+    }
+    if (pluginSlot != null) {
+      pluginSlot.close();
+      return;
+    }
+    if (staticSession != null) {
+      try {
+        staticSession.close();
+      } catch (Throwable t) {
+        if (t instanceof VirtualMachineError) {
+          throw (VirtualMachineError) t;
+        }
+        LOG.log(Level.WARNING, "Error closing studio session", t);
+      }
+    }
   }
 
   public CorePaletteStore paletteStore() {
@@ -171,7 +248,12 @@ public final class CoreStudioHost {
    * config.baseRomPath()} (when present) or {@code ir/kintsugi/manifest.json}'s {@code namespace}.
    */
   public static PluginSnapshot detectActiveGamePlugin(SozoStudioServer.Config config) {
-    SozoPluginRegistry registry = SozoPluginRegistry.loadDefault();
+    return detectActiveGamePlugin(config, SozoPluginRegistry.class.getClassLoader());
+  }
+
+  static PluginSnapshot detectActiveGamePlugin(
+      SozoStudioServer.Config config, ClassLoader classLoader) {
+    SozoPluginRegistry registry = SozoPluginRegistry.loadWithClassLoader(classLoader);
     List<String> availableIds = new ArrayList<>();
     for (SozoGamePlugin p : registry.allPlugins()) {
       availableIds.add(p.id());

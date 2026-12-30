@@ -57,6 +57,8 @@ import sozo.sozostudio.CrossRegionResolver.ResolvedImport;
 import sozo.sozostudio.LocalizationStore.Document;
 import sozo.sozostudio.LocalizationStore.ImportEntry;
 import sozo.sozostudio.LocalizationStore.RegionMeta;
+import sozo.sozostudio.ReloadablePluginSlot.Lease;
+import sozo.sozostudio.ReloadablePluginSlot.ReloadResult;
 import sozo.sozostudio.plugin.SozoStudioPlugin;
 import sozo.sozostudio.plugin.SozoStudioPlugin.PaletteTarget;
 import sozo.sozostudio.plugin.SozoStudioPlugin.StudioTabSpec;
@@ -291,10 +293,37 @@ public final class StudioApiHandlers {
         replays.handle(exchange, method, segs);
         return;
       }
+      case "dev" -> {
+        if (segs.length == 3 && "plugin".equals(segs[2])) {
+          Optional<ReloadablePluginSlot> slot = host.pluginReloadSlot();
+          if (slot.isEmpty()) {
+            sendError(exchange, 404, "Plugin hot-reload is disabled");
+            return;
+          }
+          requireMethod(exchange, method, "GET");
+          handleDevPluginStatus(exchange, slot.get());
+          return;
+        }
+        if (segs.length == 4 && "plugin".equals(segs[2]) && "reload".equals(segs[3])) {
+          Optional<ReloadablePluginSlot> slot = host.pluginReloadSlot();
+          if (slot.isEmpty()) {
+            sendError(exchange, 404, "Plugin hot-reload is disabled");
+            return;
+          }
+          requireMethod(exchange, method, "POST");
+          handleDevPluginReload(exchange, slot.get());
+          return;
+        }
+      }
       case "ide" -> {
         String region = parseOptionalRegionQuery(exchange);
-        if ((region == null || host.session().supportsRegionIde())
-            && host.session().handleApi(exchange, method, rawPath, segs)) {
+        boolean handledByPlugin;
+        try (Lease lease = host.acquirePluginLease()) {
+          handledByPlugin =
+              (region == null || lease.session().supportsRegionIde())
+                  && lease.session().handleApi(exchange, method, rawPath, segs);
+        }
+        if (handledByPlugin) {
           return;
         }
         handleIdeFallback(exchange, method, rawPath, segs, region);
@@ -433,7 +462,11 @@ public final class StudioApiHandlers {
       }
     }
 
-    if (host.session().handleApi(exchange, method, rawPath, segs)) {
+    boolean handled;
+    try (Lease lease = host.acquirePluginLease()) {
+      handled = lease.session().handleApi(exchange, method, rawPath, segs);
+    }
+    if (handled) {
       return;
     }
     sendError(exchange, 404, "Unknown endpoint: " + rawPath);
@@ -534,10 +567,53 @@ public final class StudioApiHandlers {
 
   // ------------------------------------------------------------------ core handlers
 
+  private void handleDevPluginStatus(HttpExchange exchange, ReloadablePluginSlot slot)
+      throws IOException {
+    ReloadablePluginSlot.Status st = slot.status();
+    sendJson(
+        exchange,
+        200,
+        JsonObject.builder()
+            .put("classpath_entries_count", st.classpathEntriesCount())
+            .put("enabled", st.enabled())
+            .put("generation", st.generation())
+            .put("last_error", nullableString(st.lastError()))
+            .put("last_reload_ms", st.lastReloadMs())
+            .put("loaded_at", nullableString(st.loadedAt() != null ? st.loadedAt().toString() : null))
+            .put("plugin_class", nullableString(st.pluginClass()))
+            .put("reload_count", st.reloadCount())
+            .put("watching", st.watching())
+            .put("web_dir_enabled", st.webDirEnabled())
+            .build());
+  }
+
+  private void handleDevPluginReload(HttpExchange exchange, ReloadablePluginSlot slot)
+      throws IOException {
+    ReloadResult res = slot.reload();
+    if (res.ok()) {
+      sendJson(
+          exchange,
+          200,
+          JsonObject.builder()
+              .put("elapsed_ms", res.elapsedMs())
+              .put("generation", res.generation())
+              .put("ok", true)
+              .put("plugin_class", nullableString(res.pluginClass()))
+              .build());
+      return;
+    }
+    sendJson(
+        exchange,
+        500,
+        JsonObject.builder()
+            .put("error", res.error() != null ? res.error() : "Plugin reload failed")
+            .put("generation", res.generation())
+            .put("ok", false)
+            .build());
+  }
+
   private void handleStatus(HttpExchange exchange) throws IOException {
     SozoStudioServer.Config cfg = host.config();
-    PluginSnapshot plugin = host.gamePlugin();
-    SozoStudioPlugin studioPlugin = host.studioPlugin();
 
     List<RegionStatus> regionStatuses;
     String regionsError = null;
@@ -552,63 +628,74 @@ public final class StudioApiHandlers {
       regionsArr.add(encodeRegionStatus(rs));
     }
 
-    JsonObject.Builder b =
-        JsonObject.builder()
-            .put("build_dir", cfg.buildDir().toAbsolutePath().normalize().toString())
-            .put("has_kintsugi", host.hasKintsugi())
-            .put("kintsugi_dir", cfg.kintsugiDir().toAbsolutePath().normalize().toString())
-            .put("maps_dir", cfg.mapsDir().toAbsolutePath().normalize().toString())
-            .put("mods_dir", cfg.modsDir().toAbsolutePath().normalize().toString())
-            .put("multi_region", regionStatuses.size() > 1)
-            .put("ok", true)
-            .put("pack_reload_enabled", host.session().supportsPackRom() && (sylphBaseUrl != null || sylphCompareBaseUrl != null))
-            .put("plugin_capabilities", JsonArray.ofStrings(plugin.enabledCapabilities()))
-            .put("plugin_display_name", plugin.displayName())
-            .put("plugin_id", plugin.id())
-            .put("primary_region", cfg.primaryRegion())
-            .put("project_dir", cfg.projectDir().toAbsolutePath().normalize().toString())
-            .put("regions", regionsArr.build())
-            .put("safe_sylph_tools", JsonArray.ofStrings(SAFE_SYLPH_TOOLS))
-            .put("sprites_dir", cfg.spritesDir().toAbsolutePath().normalize().toString())
-            .put("studio_plugin", encodeStudioPlugin(studioPlugin))
-            .put("sylph_compare_enabled", sylphCompareBaseUrl != null)
-            .put("sylph_compare_url", nullableString(sylphCompareBaseUrl))
-            .put("sylph_enabled", sylphBaseUrl != null)
-            .put("sylph_password_configured", sylphPassword != null)
-            .put("sylph_url", nullableString(sylphBaseUrl))
-            .put("version", SozoStudioServer.VERSION);
-    if (regionsError != null) {
-      b.put("regions_error", regionsError);
-    }
+    JsonObject payload;
+    try (Lease lease = host.acquirePluginLease()) {
+      PluginSnapshot plugin = lease.gamePlugin();
+      SozoStudioPlugin studioPlugin = lease.plugin();
+      StudioSession session = lease.session();
+      JsonObject.Builder b =
+          JsonObject.builder()
+              .put("build_dir", cfg.buildDir().toAbsolutePath().normalize().toString())
+              .put("has_kintsugi", host.hasKintsugi())
+              .put("kintsugi_dir", cfg.kintsugiDir().toAbsolutePath().normalize().toString())
+              .put("maps_dir", cfg.mapsDir().toAbsolutePath().normalize().toString())
+              .put("mods_dir", cfg.modsDir().toAbsolutePath().normalize().toString())
+              .put("multi_region", regionStatuses.size() > 1)
+              .put("ok", true)
+              .put(
+                  "pack_reload_enabled",
+                  session.supportsPackRom() && (sylphBaseUrl != null || sylphCompareBaseUrl != null))
+              .put("plugin_capabilities", JsonArray.ofStrings(plugin.enabledCapabilities()))
+              .put("plugin_display_name", plugin.displayName())
+              .put("plugin_id", plugin.id())
+              .put("primary_region", cfg.primaryRegion())
+              .put("project_dir", cfg.projectDir().toAbsolutePath().normalize().toString())
+              .put("regions", regionsArr.build())
+              .put("safe_sylph_tools", JsonArray.ofStrings(SAFE_SYLPH_TOOLS))
+              .put("sprites_dir", cfg.spritesDir().toAbsolutePath().normalize().toString())
+              .put("studio_plugin", encodeStudioPlugin(studioPlugin))
+              .put("sylph_compare_enabled", sylphCompareBaseUrl != null)
+              .put("sylph_compare_url", nullableString(sylphCompareBaseUrl))
+              .put("sylph_enabled", sylphBaseUrl != null)
+              .put("sylph_password_configured", sylphPassword != null)
+              .put("sylph_url", nullableString(sylphBaseUrl))
+              .put("version", SozoStudioServer.VERSION);
+      if (regionsError != null) {
+        b.put("regions_error", regionsError);
+      }
 
-    host.session().enrichStatus(b);
-    sendJson(exchange, 200, b.build());
+      session.enrichStatus(b);
+      payload = b.build();
+    }
+    sendJson(exchange, 200, payload);
   }
 
   private void handlePlugin(HttpExchange exchange) throws IOException {
-    PluginSnapshot p = host.gamePlugin();
-    SozoStudioPlugin studioPlugin = host.studioPlugin();
-    JsonObject caps =
-        JsonObject.builder()
-            .put("audio", p.audio())
-            .put("map", p.map())
-            .put("script", p.script())
-            .put("sprite", p.sprite())
-            .put("text", p.text())
-            .build();
-    sendJson(
-        exchange,
-        200,
-        JsonObject.builder()
-            .put("available_plugins", JsonArray.ofStrings(p.availablePlugins()))
-            .put("capabilities", caps)
-            .put("display_name", p.displayName())
-            .put("enabled_capabilities", JsonArray.ofStrings(p.enabledCapabilities()))
-            .put("id", p.id())
-            .put("ok", true)
-            .put("revisions", JsonArray.ofStrings(p.revisions()))
-            .put("studio_plugin", encodeStudioPlugin(studioPlugin))
-            .build());
+    JsonObject payload;
+    try (Lease lease = host.acquirePluginLease()) {
+      PluginSnapshot p = lease.gamePlugin();
+      SozoStudioPlugin studioPlugin = lease.plugin();
+      JsonObject caps =
+          JsonObject.builder()
+              .put("audio", p.audio())
+              .put("map", p.map())
+              .put("script", p.script())
+              .put("sprite", p.sprite())
+              .put("text", p.text())
+              .build();
+      payload =
+          JsonObject.builder()
+              .put("available_plugins", JsonArray.ofStrings(p.availablePlugins()))
+              .put("capabilities", caps)
+              .put("display_name", p.displayName())
+              .put("enabled_capabilities", JsonArray.ofStrings(p.enabledCapabilities()))
+              .put("id", p.id())
+              .put("ok", true)
+              .put("revisions", JsonArray.ofStrings(p.revisions()))
+              .put("studio_plugin", encodeStudioPlugin(studioPlugin))
+              .build();
+    }
+    sendJson(exchange, 200, payload);
   }
 
   private static JsonObject encodeStudioPlugin(SozoStudioPlugin sp) {
@@ -714,11 +801,15 @@ public final class StudioApiHandlers {
     }
     Path kintsugi = binding.projectDir().resolve("ir/kintsugi");
     return regionPaletteStores.computeIfAbsent(
-        region, ignored -> new CorePaletteStore(kintsugi, host.studioPlugin()));
+        region, ignored -> new CorePaletteStore(kintsugi, host::studioPlugin));
   }
 
   private void handleListPalettes(HttpExchange exchange, String region) throws IOException {
-    List<PaletteSummary> list = resolvePaletteStore(region).listPalettes();
+    CorePaletteStore store = resolvePaletteStore(region);
+    List<PaletteSummary> list;
+    try (Lease lease = host.acquirePluginLease()) {
+      list = store.listPalettes(lease.plugin());
+    }
     JsonArray.Builder arr = JsonArray.builder();
     for (PaletteSummary p : list) {
       arr.add(
@@ -742,7 +833,11 @@ public final class StudioApiHandlers {
 
   private void handleGetPalette(HttpExchange exchange, String palId, String region)
       throws IOException {
-    PaletteData data = resolvePaletteStore(region).loadPalette(palId);
+    CorePaletteStore store = resolvePaletteStore(region);
+    PaletteData data;
+    try (Lease lease = host.acquirePluginLease()) {
+      data = store.loadPalette(palId, lease.plugin());
+    }
     if (data == null) {
       sendError(exchange, 404, "Palette not found: " + palId);
       return;
@@ -756,12 +851,17 @@ public final class StudioApiHandlers {
     boolean syncExtra =
         body.getOptionalBool("sync_extra", body.getOptionalBool("sync_will_cycles", false));
     List<List<Integer>> rows = parsePaletteRows(rowsArr);
-    PaletteData saved = host.paletteStore().savePalette(palId, rows);
+    PaletteData saved;
+    try (Lease lease = host.acquirePluginLease()) {
+      saved = host.paletteStore().savePalette(palId, rows, lease.plugin());
+      if (saved != null) {
+        lease.session().afterPaletteSaved(palId, rows, syncExtra);
+      }
+    }
     if (saved == null) {
       sendError(exchange, 404, "Palette not found: " + palId);
       return;
     }
-    host.session().afterPaletteSaved(palId, rows, syncExtra);
     sendJson(exchange, 200, encodePaletteData(saved));
   }
 
@@ -794,7 +894,11 @@ public final class StudioApiHandlers {
       sendError(exchange, 503, "Target Sylph Web server is not configured");
       return;
     }
-    PaletteData diskData = resolvePaletteStore(queryRegion).loadPalette(palId);
+    CorePaletteStore pokeStore = resolvePaletteStore(queryRegion);
+    PaletteData diskData;
+    try (Lease lease = host.acquirePluginLease()) {
+      diskData = pokeStore.loadPalette(palId, lease.plugin());
+    }
     if (diskData == null && (body == null || body.getOptionalArray("rows") == null)) {
       sendError(exchange, 404, "Palette not found: " + palId);
       return;
@@ -865,7 +969,10 @@ public final class StudioApiHandlers {
     boolean allowRomMismatch =
         body == null || body.getOptionalBool("allow_rom_mismatch", true);
 
-    Optional<PackOutcomeSummary> packed = host.session().packRom(body);
+    Optional<PackOutcomeSummary> packed;
+    try (Lease lease = host.acquirePluginLease()) {
+      packed = lease.session().packRom(body);
+    }
     if (packed.isEmpty()) {
       sendError(exchange, 501, "Active studio plugin does not implement ROM packing");
       return;
@@ -1029,7 +1136,10 @@ public final class StudioApiHandlers {
     } else if ("packed".equals(source)) {
       Path packed = lastPackedRom;
       if (packed == null) {
-        packed = host.session().lastPackedRom().map(p -> p.toAbsolutePath().normalize()).orElse(null);
+        try (Lease lease = host.acquirePluginLease()) {
+          packed =
+              lease.session().lastPackedRom().map(p -> p.toAbsolutePath().normalize()).orElse(null);
+        }
       }
       if (packed == null || !Files.isRegularFile(packed)) {
         throw new BadRequestException("No packed ROM is available; run Pack & Reload first");

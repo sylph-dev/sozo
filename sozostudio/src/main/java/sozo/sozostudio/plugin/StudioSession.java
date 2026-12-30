@@ -15,7 +15,7 @@ import sozo.kintsugi.json.JsonObject;
  * sprites, scripts, budgets), enrich {@code GET /api/status}, and provide ROM packing for Core's
  * one-click {@code POST /api/pack-and-reload}.
  */
-public interface StudioSession {
+public interface StudioSession extends AutoCloseable {
 
   /**
    * Handles a game-specific {@code /api/...} request.
@@ -78,6 +78,17 @@ public interface StudioSession {
   default boolean supportsRegionIde() {
     return false;
   }
+
+  /**
+   * Releases resources owned by this session (background threads, executors, file watchers, open
+   * streams/bundles, or static/global caches referencing plugin classes) when the server stops or a
+   * new plugin generation is hot-reloaded.
+   *
+   * <p>Invoked after active requests on this generation finish draining (or a bounded drain timeout
+   * elapses) and immediately before the plugin's {@link java.net.URLClassLoader} is closed.
+   */
+  @Override
+  default void close() throws IOException {}
 
   /** Minimal game-agnostic summary of a packed ROM returned to Core for hot-reloading. */
   record PackOutcomeSummary(
