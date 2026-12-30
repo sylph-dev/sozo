@@ -45,7 +45,7 @@ export function mountAssist(container, ctx) {
         <label>Object<select data-map="object"></select></label>
         <p data-map="info"></p>
         <div class="mapAssist-row">
-          <button data-map="script">Open script</button><button data-map="research">Research</button>
+          <button data-map="script">Open script</button><button data-map="research" title="Open ROM analysis for this object">Analysis</button>
           <button data-map="play">Play from here</button><button data-map="capture">Bind current state</button>
         </div>
         <p role="status"></p><pre></pre>

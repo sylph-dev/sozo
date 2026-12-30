@@ -1,6 +1,6 @@
-# Research workspace · format 1
+# Analysis workspace · format 1
 
-Use Research to connect a project resource to an address, record a hypothesis, then test it on a private emulator fork. Saving an entry changes only project notes. It does not patch a ROM, save a checkpoint, modify emulator knowledge, or publish information. Bind Studio to loopback on a trusted machine. Configure `--rom` with the base image and `--sylph-url` and `--sylph-password` with the primary player. Start a new Studio session if you replace the base image.
+Use **Analysis** (internal workspace view ID `research`) to connect a project resource to an address, record a hypothesis, then test it on a private emulator fork. Saving an entry changes only project notes. It does not patch a ROM, save a checkpoint, modify emulator knowledge, or publish information. Bind Studio to loopback on a trusted machine. Configure `--rom` with the base image and `--sylph-url` and `--sylph-password` with the primary player. Start a new Studio session if you replace the base image.
 
 ## Example: follow a byte through a program
 

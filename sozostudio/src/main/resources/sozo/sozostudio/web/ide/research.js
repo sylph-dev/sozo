@@ -134,7 +134,7 @@ export async function mountResearch(container, ctx) {
     </form>
     <div class="rs-tabs" aria-label="Memory view"></div>
     <div class="rs-view" tabindex="0"></div>
-    <div class="rs-tabs" aria-label="Research tools"></div>
+    <div class="rs-tabs" aria-label="Analysis tools"></div>
     <div class="rs-panel"></div>
     <footer class="rs-bar"><span role="status"></span></footer>
   </div>`;
@@ -160,7 +160,7 @@ export async function mountResearch(container, ctx) {
     save.disabled = !dirty;
     if (dirty) say("Unsaved changes");
   }
-  const discard = () => !dirty || window.confirm("Discard unsaved research changes?");
+  const discard = () => !dirty || window.confirm("Discard unsaved Analysis changes?");
   const reload = button("Reload", () => discard() && load());
   const remove = button("Delete", () => {
     if (window.confirm(`Delete the saved record for ${selected.symbol} and discard edits? Project defaults will reappear if available.`)) persist(true);
@@ -169,7 +169,7 @@ export async function mountResearch(container, ctx) {
   q(".rs-main footer").append(reload, remove, save);
 
   function refreshIndex(data) {
-    if (data.version !== 1 || !Array.isArray(data.entries) || typeof data.revision !== "string") throw new Error("Unsupported research database.");
+    if (data.version !== 1 || !Array.isArray(data.entries) || typeof data.revision !== "string") throw new Error("Unsupported analysis database.");
     db = data;
     index = researchIndex(resources, data.entries);
     const old = type.value;
@@ -231,7 +231,7 @@ export async function mountResearch(container, ctx) {
   async function load() {
     root.inert = true;
     coverage();
-    say("Loading research…");
+    say("Loading analysis…");
     try {
       const data = await ctx.get(API);
       if (dead) return;
@@ -240,12 +240,12 @@ export async function mountResearch(container, ctx) {
       const id = selected?.id ?? ctx.researchId ?? ctx.resource?.id;
       const focus = index.get(id) || Array.from(index.values()).find(e => id && e.resource === id);
       choose(focus || index.values().next().value || null, true);
-      if (!focus && ctx.researchId) say("No matching research entry.");
+      if (!focus && ctx.researchId) say("No matching analysis entry.");
     } catch (err) {
       if (!db) {
-        for (const b of root.querySelectorAll("aside button, aside input, [data-type], .rs-main footer button, .rs-tabs[aria-label='Research tools'] button")) b.disabled = b !== reload;
+        for (const b of root.querySelectorAll("aside button, aside input, [data-type], .rs-main footer button, .rs-tabs[aria-label='Analysis tools'] button")) b.disabled = b !== reload;
         inspect(cursor);
-        edit.textContent = "Research records unavailable. Browse memory or reload to retry.";
+        edit.textContent = "Analysis records unavailable. Browse memory or reload to retry.";
       }
       say(err.message, true);
     } finally {

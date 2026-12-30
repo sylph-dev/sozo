@@ -283,7 +283,7 @@ function bindPanel(name) {
 // ==================== WORKSPACE VIEWS ====================
 
 function canLeaveResearch() {
-  return !state.researchDirty || window.confirm('Discard unsaved Research changes?');
+  return !state.researchDirty || window.confirm('Discard unsaved Analysis changes?');
 }
 
 function switchWorkspaceView(view, researchId = null) {
@@ -369,7 +369,7 @@ async function mountTool(view, current, researchId) {
       else cleanup?.();
     }
   } catch (err) {
-    if (current()) container.textContent = `Unable to load ${view}: ${err.message}`;
+    if (current()) container.textContent = `Unable to load ${search ? 'search' : 'analysis'}: ${err.message}`;
   }
 }
 
@@ -1766,7 +1766,7 @@ function commands() {
   const entries = [
     ['Quick open', () => openQuickOpen(), 'Ctrl+P'],
     ['Search and replace in project', () => switchWorkspaceView('search'), 'Ctrl+Shift+F'],
-    ['Research', () => switchWorkspaceView('research')],
+    ['Analysis', () => switchWorkspaceView('research')],
     ['Workbench', () => $('btn-ws-workbench').click()],
     ['Play & Tests', () => switchWorkspaceView('play')],
     ['Palette Lab', () => switchWorkspaceView('palettes')],

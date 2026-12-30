@@ -1201,7 +1201,7 @@ kbd {
   #resize-split::before { background-size: 32px 2px; }
   #res-folder, .ide-breadcrumb .ide-sep { display: none; }
 }
-@media (max-width: 1250px) {
+@media (max-width: 1400px) {
   .ide-brand .ide-badge { display: none; }
   .ide-brand { min-width: 0; }
   .ide-topbar { gap: 4px; padding-inline: 6px; }
